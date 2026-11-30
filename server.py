@@ -1104,6 +1104,26 @@ FIXED_PHRASES = {
     # definitely) as 可听. "可听" IS a real word (audible), so only the
     # full phrase is rewritten, never bare "可听".
     "这个时候可听就会有同学问了": "这个时候肯定就会有同学问了",
+    # Reported 2026-11-30 on the video about 十五五规划 / AI 自媒体博主赚钱:
+    # four mishearings, all in the closing summary.
+    # "十五部规划" is Whisper hearing 十五五规划 (the 15th Five-Year Plan)
+    # as 十五部规划. The wrong form is not a real term. The same error also
+    # comes out with digits as "15部估计划" (the user's screenshot) and
+    # "十五部估计划" -- all three variants are listed.
+    "十五部规划": "十五五规划",
+    "十五部估计划": "十五五规划",
+    "15部估计划": "十五五规划",
+    # "趁热点" is Whisper hearing 蹭热点 (riding trending topics) as 趁热点.
+    # "蹭热点" is the standard term for this kind of content; "趁热点" is
+    # not a set phrase, so it is safe to rewrite outright.
+    "趁热点": "蹭热点",
+    # "很定的解法" is Whisper hearing 恒定的解法 (the fixed/constant
+    # solution) as 很定的解法. "很定" is not a word, so the full phrase
+    # is rewritten; bare "很定" is left alone.
+    "很定的解法": "恒定的解法",
+    # "西东见" is Whisper hearing 雄起 (xiong qi, the Sichuan cheer "rise
+    # up") as 西东见. "西东见" is gibberish, not a real phrase.
+    "西东见": "雄起",
 }
 # Regex rules for the same kind of trap, where the wrong form varies.
 # Reported 2026-11-19 on a "advice for young people" video, all three missed

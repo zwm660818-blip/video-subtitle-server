@@ -1016,6 +1016,7 @@ async function submitJob(url, deadline){
 }
 async function pollJob(jobId, deadline){
   var first = true;
+  var failStreak = 0; /* 连续查不到进度的次数：服务器重启/睡着时 /jobs 不回 JSON，之前是静默 continue 到 15 分钟 */
   while(true){
     if(!first) await sleepMs(POLL_MS);
     first = false;
@@ -1035,9 +1036,22 @@ async function pollJob(jobId, deadline){
       throw { plain: '上次那个任务已经不在了，服务器可能中途重启过。重新粘贴链接再转一次吧。', raw: '任务不存在（404），job_id：' + jobId };
     }
     if(!out || !out.data){
-      /* 这一轮没查到（服务器打盹或网络抖动），下一轮接着查，直到总超时 */
+      /* 这一轮没查到（服务器打盹、重启或网络抖动）：记一次，连续 3 次就主动叫醒一次；
+         连续 6 次还查不到就明说任务丢了，别让页面在第 4 步空转到 15 分钟 */
+      failStreak++;
+      if(failStreak === 3){
+        document.getElementById('wake-note').classList.add('show');
+        await wakeServer(60000);
+        document.getElementById('wake-note').classList.remove('show');
+        /* 叫醒后马上再查一次：如果服务器醒了但任务没了，下一轮会走 404 分支明说 */
+        continue;
+      }
+      if(failStreak >= 6){
+        throw { plain: '服务器中途重启了，刚才那个任务丢了。重新粘贴链接再转一次就行，不用等。', raw: '连续 6 轮查不到任务进度（/jobs 无回应），job_id：' + jobId };
+      }
       continue;
     }
+    failStreak = 0;
     serverAwakeAt = Date.now();
     var d = out.data;
     var status = String(d.status || '').toLowerCase();
