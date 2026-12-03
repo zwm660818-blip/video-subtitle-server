@@ -1124,6 +1124,57 @@ FIXED_PHRASES = {
     # "西东见" is Whisper hearing 雄起 (xiong qi, the Sichuan cheer "rise
     # up") as 西东见. "西东见" is gibberish, not a real phrase.
     "西东见": "雄起",
+    # Reported 2026-12-03 on the Douyin video of Sun Yuchen talking about
+    # the AI bubble (Lin Ke interview): Whisper mishears English names
+    # and several set phrases. Only the clear, unambiguous ones are
+    # listed; the garbled fragments that can't be pinned down ("就家人二指了",
+    # "小豆", "W装神弄鬼", "买烂的装备股票", "如果你撤过的话") and the
+    # desktop AI agent tool names it couldn't identify ("Growth Board",
+    # "MuseGorkobot") are left alone.
+    # Dario Amodei (Anthropic founder) comes out as Darrell / Darrow /
+    # Darrel. All three are real names elsewhere, but in a Chinese AI
+    # video they are Whisper hearing "Dario"; same trade-off as "AMI"->"AI"
+    # above (the real use is rare in these videos).
+    "Darrell": "Dario",
+    "Darrow": "Dario",
+    "Darrel": "Dario",
+    # Anthropic comes out as "Anthony Chobik". Same kind of mishearing
+    # as "Astrobic"/"Acerobic" above; the wrong form is not a real name.
+    "Anthony Chobik": "Anthropic",
+    # OpenAI comes out as "OVN". "OVN" is a real tech term (Open Virtual
+    # Network), so only rewrite it in the two spoken constructions from
+    # the video, never bare "OVN".
+    "用OVN": "用OpenAI",
+    "OVN老": "OpenAI老",
+    # "模棱两可" (ambiguous, hedging) heard as "摸了两个". "摸了两个"
+    # is not a set phrase; only the full "说摸了两个" is rewritten.
+    "说摸了两个": "说模棱两可",
+    # Restaurant booking: 订位 (ding wei) heard as 定个位 / 定位 / 听到位.
+    # "定个位" is not standard; "订位" is the restaurant term.
+    "定个位": "订个位",
+    # "定位" IS a real word (GPS/market positioning), so only rewrite it
+    # in the exact spoken construction from the video.
+    "可以回答，可以去定位": "可以回答，可以去订位",
+    # "听到位" (heard clearly) is a real phrase, so only rewrite it in
+    # the exact spoken construction from the video.
+    "一定能听到位": "一定能订到位",
+    # "车轱辘话" (talking in circles) heard as "扯咕噜话". "咕噜话"
+    # is not a set phrase; "车轱辘话" is the idiom.
+    "扯咕噜话": "扯车轱辘话",
+    # "判断" (judgment) heard as "盘子" (plate). "盘子" is a real word
+    # (a dish), so only rewrite it in the exact spoken construction.
+    "就会给你一个盘子": "就会给你一个判断",
+    # "价钱" heard as "情价". "情价" is not a word.
+    "同样的情价": "同样的价钱",
+    # Garbled sentence about accountability for bid-ranking ads. The
+    # wrong form is nonsensical, so the whole phrase is rewritten.
+    "也没有道理对你调避责任": "也没人能追究你的责任",
+    # Clause-initial "Cloud" = Claude ("Cloud的宪法", "Cloud今天能",
+    # "Cloud最大程度上"). Bare "Cloud" is not rewritten (Google Cloud /
+    # iCloud are real names); the prefixed cases are in FIXED_PATTERNS.
+    "Cloud的宪法": "Claude的宪法",
+    "Cloud今天能": "Claude今天能",
+    "Cloud最大程度上": "Claude最大程度上",
 }
 # Regex rules for the same kind of trap, where the wrong form varies.
 # Reported 2026-11-19 on a "advice for young people" video, all three missed
@@ -1143,7 +1194,9 @@ FIXED_PATTERNS = [
     # Reported 2026-11-20 on the Anthropic IPO video: standalone "Cloud"
     # means Claude ("这个Cloud", "这Cloud", "老A的Cloud"). Bare "Cloud" is
     # NOT rewritten: Google Cloud / iCloud are real names.
-    (re.compile(r"(这个|这|老A的)Cloud"), r"\1Claude"),
+    # Extended 2026-12-03 (Sun Yuchen AI-bubble video): also "那个Cloud"
+    # and "用Cloud". The (?![a-zA-Z]) guard keeps "Cloudflare" intact.
+    (re.compile(r"(这个|这|那个|老A的|用)Cloud(?![a-zA-Z])"), r"\1Claude"),
     # Reported 2026-11-25 on the Douyin video "年少有为真的不是什么好事":
     # "复战" is the same 负债 mishearing as "负战" above (the user's run
     # had "复战" where a re-run had "负战"). But "复战" is a real word
