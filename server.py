@@ -1196,7 +1196,9 @@ FIXED_PATTERNS = [
     # NOT rewritten: Google Cloud / iCloud are real names.
     # Extended 2026-12-03 (Sun Yuchen AI-bubble video): also "那个Cloud"
     # and "用Cloud". The (?![a-zA-Z]) guard keeps "Cloudflare" intact.
-    (re.compile(r"(这个|这|那个|老A的|用)Cloud(?![a-zA-Z])"), r"\1Claude"),
+    # Extended again 2026-12-03 after live verification of job 521732718857:
+    # "看好Cloud" (bullish on Claude) was the one Cloud left unconverted.
+    (re.compile(r"(这个|这|那个|老A的|用|看好)Cloud(?![a-zA-Z])"), r"\1Claude"),
     # Reported 2026-11-25 on the Douyin video "年少有为真的不是什么好事":
     # "复战" is the same 负债 mishearing as "负战" above (the user's run
     # had "复战" where a re-run had "负战"). But "复战" is a real word
