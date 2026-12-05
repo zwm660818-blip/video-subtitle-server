@@ -18,6 +18,9 @@
   - 失败：`{"status": "error", "error": "一句话说明", "step": "parse|download|audio|transcribe|config|input"}`
   - 任务不存在：HTTP 404，`{"status": "error", "error": "任务不存在或已过期，请重新提交"}`
 
+- `POST /manual/generate`，JSON body `{"job_id": "..."}` → HTTP 202 `{"manual_job_id": "m..."}`，再用 `GET /jobs/{manual_job_id}` 轮询；done 时 `steps` 是 `[{step, title, timestamp, desc, highlight, image}]`，image 是 JPEG 的 Base64 data URI。视频只在转写完成后 1 小时内还在服务器上，过期返回 410。
+- `POST /manual/recapture`，JSON body `{"manual_job_id": "...", "step": 1, "timestamp": 61.2}` → 重新截一帧，返回新的 image。
+- `POST /manual/export`，JSON body `{"manual_job_id": "...", "steps": [{"step": 1, "title": "...", "desc": "...", "highlight": ""}], "format": "pdf"}` → 文件流下载（pdf/docx）。
   任务只存在内存里，容器休眠会丢任务，页面遇到这种情况请提示重新提交。任务 1 小时后自动清理。
 
 ## 流程
@@ -65,4 +68,4 @@ Render 免费档部署时会要求绑卡（$1 临时预授权），没卡走不�
 - 长视频先下载再转写，20 分钟视频全程约 1 分钟左右。
 - 这是个个人试用后端，CORS 全开，没有做鉴权——别把地址公开到处发。
 
-<!-- redeploy 2026-11-18 07:38: trigger SnapDeploy auto-deploy for language auto-detect + /translate (main 9467d3f) -->
+<!-- redeploy 2026-12-05 13:30: trigger SnapDeploy auto-deploy for tutorial manual feature (main eb453fdc; auto-deploy toggle was off, re-enabled 13:04) -->
