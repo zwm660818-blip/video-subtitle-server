@@ -1734,6 +1734,14 @@ def do_transcribe(
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
 JOB_TTL_SECONDS = 3600
+# A finished manual lives longer than its source video: the video file
+# is the disk hog (tens of MB), the manual itself is only its steps +
+# screenshots (~2 MB in memory, ~1 MB of JPEGs on disk). So a manual
+# job gets 24 h on the server while the source video is deleted after
+# 1 h; viewing/editing/exporting the manual still works, only
+# recapture (+/-2s) needs a fresh transcription. Nothing survives a
+# container restart -- the browser keeps its own copy too (IndexedDB).
+MANUAL_TTL_SECONDS = 86400
 
 
 def _run_job(job_id: str, url: str, mode: str, api_key: str, annotate: bool = False, punctuate: bool = True) -> None:
@@ -1826,20 +1834,35 @@ def _run_file_job(job_id: str, file_path: str, filename: str, mode: str, api_key
 def _cleanup_jobs() -> None:
     now = time.time()
     with jobs_lock:
+        def _ttl(job: dict) -> float:
+            # Manual jobs (they carry _source_job_id) live 24 h; a plain
+            # transcription job and its video live 1 h.
+            return MANUAL_TTL_SECONDS if job.get("_source_job_id") else JOB_TTL_SECONDS
         stale = [
             jid for jid, job in jobs.items()
-            if now - job.get("created_at", now) > JOB_TTL_SECONDS
+            if now - job.get("created_at", now) > _ttl(job)
         ]
-        # A manual job dies with its source job: its screenshots live in
-        # the source job's dir, so the video is gone with it.
-        for jid in list(jobs):
-            src = jobs[jid].get("_source_job_id")
-            if src and src in stale and jid not in stale:
-                stale.append(jid)
+        # A stale transcription job loses only its video file: its dir
+        # (with the screenshots) survives while a live manual job still
+        # references it, so the manual keeps working after the video is
+        # gone. Recapture is the only thing that needs the video back.
+        for jid in stale:
+            job = jobs[jid]
+            if not job.get("_source_job_id"):
+                vp = job.get("_video_path")
+                if vp:
+                    try:
+                        Path(vp).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+        # A dir is deleted only when no live job references it any more.
+        live_dirs = {
+            jobs[j].get("_video_dir") for j in jobs if j not in stale
+        }
         dirs = set()
         for jid in stale:
             d = jobs[jid].get("_video_dir")
-            if d:
+            if d and d not in live_dirs:
                 dirs.add(d)
             del jobs[jid]
     for d in dirs:
@@ -2064,19 +2087,20 @@ MANUAL_STEPS_SYSTEM = (
     "请只提炼真正的操作步骤，过滤开场白、寒暄、广告、重复和感想。"
     "只返回一个 JSON 数组，不要任何解释、不要 markdown 代码块："
     "[{\"step\": 1, \"title\": \"官网下载\", \"timestamp\": 12.0, \"pos\": 0.5, "
-    "\"desc\": \"打开 openai.com，点产品选 Codex，下载对应系统版本\", \"highlight\": \"openai.com\"}]。"
+    "\"desc\": \"打开 openai.com，点右上角“产品”选 Codex，再点“下载”，按你的系统（Windows 或 Mac）下对应版本；"
+    "如果官网打不开，就用电脑自带的微软商店，搜 ChatGPT 安装，效果一样。\"}]。"
     "规则：最多 12 步；timestamp 必须是下面字幕里某一段的 start 值，不要编造；"
     "pos 是这个步骤在它所在那段字幕文字里的相对位置：0 表示这段开头就提到，1 表示这段结尾才提到，"
     "按步骤在文字里出现的位置估算（比如提到在段落文字一半处就填 0.5）；"
     "注意：说话人经常先说、后演示，画面上的操作往往比提到它晚几秒到二十秒，"
     "所以 pos 要按操作实际在段落里出现的位置估，不要一律填 0；"
     "步骤按时间顺序；title 不超过 12 个字；desc 只写怎么做，不写为什么；"
-    "highlight 和 desc 必须写能直接照着做的具体信息：网址写域名、"
-    "按钮和菜单写界面上的原字、路径写完整步骤，不要只写“官网”“设置”“商店”这种笼统词；"
-    "比如去 OpenAI 官网下载，highlight 就写 openai.com，不要写“OpenAI官网”；"
-    "网址只写两种：字幕里明确出现过的，或者所指产品众所周知的官方域名，"
-    "不确定的不要编造，写视频里提到的最具体的叫法；"
-    "highlight 没有具体信息可写时填空字符串。"
+    "desc 每步写 2 到 3 句话，把怎么做写全：网址写域名、按钮和菜单写界面上的原字、"
+    "路径写完整步骤，不要只写一句话、不要只写“官网”“设置”“商店”这种笼统词；"
+    "遇到知名产品（Claude、Gemini、ChatGPT、Meta、DeepSeek 等）的官网，自己想想它的官方域名写出来，"
+    "比如 Claude 写 claude.com、Gemini 写 gemini.google.com；"
+    "只有确定是官方域名才写，不确定的就写产品名，千万不要编造网址；"
+    "网址只写两种：字幕里明确出现过的，或者所指产品众所周知的官方域名。"
 )
 
 
@@ -2187,29 +2211,33 @@ def _split_segments(segments: list[dict]) -> list[dict]:
     return out
 
 
-def _concrete_highlight(highlight: str) -> str:
-    """Replace a bare 'X官网' with the product's verified official domain.
-
-    The user raised this exact case (2026-12-05): a highlight that only
-    says 'OpenAI官网' does not tell the reader where to go. The domains
-    below are all verified, not guessed -- openai.com is OpenAI's
-    official site; ccswitch.io is CC Switch's only official website
-    per its README (confirmed by multiple independent guides,
-    2026-12-05). Any other wording is left exactly as the model wrote
-    it -- in particular an unknown product's '官网' is never mapped to
-    an invented domain.
+def _concrete_domains(text: str) -> str:
+    """Replace a bare 'X官网' in step text with the product's verified
+    official domain (2026-12-05: the user raised the OpenAI case -- a
+    step that only says 'OpenAI官网' does not tell the reader where to
+    go). The domains below are all verified, not guessed -- openai.com
+    is OpenAI's official site; ccswitch.io is CC Switch's only official
+    website per its README (confirmed by multiple independent guides);
+    meta.com is Meta Platforms' official site. The 'meta' pattern only
+    matches a bare 'Meta官网', never 'Meta AI官网' (that is meta.ai).
+    Any other wording is left exactly as the model wrote it -- in
+    particular an unknown product's '官网' is never mapped to an
+    invented domain. The prompt also asks the model to reason out
+    official domains itself (Claude, Gemini, Meta...); this is only a
+    backstop for the verified cases.
     """
     import re
-    hl = (highlight or "").strip()
-    if not hl:
-        return hl
+    out = (text or "").strip()
+    if not out:
+        return out
     for pattern, domain in (
         (r"openai\s*官网", "openai.com"),
         (r"cc\s*switch\s*官网", "ccswitch.io"),
+        (r"meta\s*官网", "meta.com"),
     ):
-        if domain not in hl.lower():
-            hl = re.sub(pattern, domain, hl, flags=re.IGNORECASE)
-    return hl
+        if domain not in out.lower():
+            out = re.sub(pattern, domain, out, flags=re.IGNORECASE)
+    return out
 
 
 def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[dict] | None:
@@ -2270,8 +2298,7 @@ def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[di
             "step": 0,  # renumbered below
             "title": title[:24],
             "timestamp": round(ts, 1),
-            "desc": desc,
-            "highlight": _concrete_highlight(str(item.get("highlight") or "")),
+            "desc": _concrete_domains(desc),
         })
     steps.sort(key=lambda s: s["timestamp"])
     # Two steps must not share one frame: spread steps closer than 3s.
@@ -2530,6 +2557,9 @@ async def manual_recapture(request: Request):
             )
         job["steps"][idx]["timestamp"] = round(ts, 1)
         job["steps"][idx]["image"] = image
+        # Using the manual keeps it alive: fresh 24 h for the manual
+        # itself (the source video's own 1 h clock is untouched).
+        job["created_at"] = time.time()
         src_id = job.get("_source_job_id")
         if src_id and src_id in jobs:
             jobs[src_id]["created_at"] = time.time()
@@ -2563,10 +2593,6 @@ def _build_manual_pdf(title: str, steps: list[dict], shots_dir: Path) -> bytes:
     title_style = ParagraphStyle("ManualTitle", fontName="NotoSansSC", fontSize=18, leading=24, spaceAfter=12)
     h_style = ParagraphStyle("ManualH", fontName="NotoSansSC", fontSize=13, leading=18, spaceBefore=10, spaceAfter=6)
     body_style = ParagraphStyle("ManualBody", fontName="NotoSansSC", fontSize=11, leading=16, spaceAfter=6)
-    hl_style = ParagraphStyle(
-        "ManualHl", fontName="NotoSansSC", fontSize=10, leading=14,
-        backColor="#f2f2f2", borderPadding=(6, 6, 6), spaceAfter=6,
-    )
     max_w = A4[0] - 144  # 72pt margins each side
     story = [Paragraph(_xml_escape(title), title_style)]
     for st in steps:
@@ -2583,8 +2609,6 @@ def _build_manual_pdf(title: str, steps: list[dict], shots_dir: Path) -> bytes:
             block.append(Spacer(1, 6))
         if st.get("desc"):
             block.append(Paragraph(_xml_escape(st["desc"]), body_style))
-        if st.get("highlight"):
-            block.append(Paragraph(_xml_escape(st["highlight"]), hl_style))
         story.append(KeepTogether(block))
     buf = io.BytesIO()
 
@@ -2619,10 +2643,6 @@ def _build_manual_docx(title: str, steps: list[dict], shots_dir: Path) -> bytes:
             doc.add_picture(str(img_path), width=Inches(6))
         if st.get("desc"):
             doc.add_paragraph(st["desc"])
-        if st.get("highlight"):
-            p = doc.add_paragraph()
-            run = p.add_run(st["highlight"])
-            run.font.name = "Consolas"
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
@@ -2663,6 +2683,9 @@ async def manual_export(request: Request):
             status_code=400,
             content={"ok": False, "error": "手册还没生成完", "step": "input"},
         )
+    # Exporting is active use: the manual gets a fresh 24 h.
+    with jobs_lock:
+        job["created_at"] = time.time()
     steps_in = body.get("steps")
     if not isinstance(steps_in, list) or not steps_in:
         return JSONResponse(
@@ -2681,7 +2704,6 @@ async def manual_export(request: Request):
             "step": n,
             "title": str(s.get("title", "")).strip(),
             "desc": str(s.get("desc", "")).strip(),
-            "highlight": str(s.get("highlight", "") or ""),
         })
     if not steps:
         return JSONResponse(

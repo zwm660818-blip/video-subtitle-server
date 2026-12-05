@@ -106,7 +106,7 @@
   .m-time{ font-size:12.5px; color:#2563eb; font-weight:700; font-variant-numeric:tabular-nums; }
   .m-field{ margin-bottom:10px; }
   .m-field input, .m-field textarea{ width:100%; border:1.5px solid #e5e7eb; background:#fff; border-radius:10px; padding:9px 11px; font-size:13.5px; color:#111827; font-family:inherit; }
-  .m-field textarea{ min-height:64px; resize:vertical; line-height:1.6; }
+  .m-field textarea{ min-height:96px; resize:vertical; line-height:1.65; }
   .m-img{ width:100%; display:block; border-radius:10px; background:#111827; }
   .m-img-empty{ padding:28px 12px; text-align:center; font-size:13px; color:#9ca3af; background:#f3f4f6; border-radius:10px; }
   .m-img-btns{ display:flex; gap:8px; margin:10px 0; }
@@ -200,7 +200,7 @@
       <button class="ghost" id="translate-btn" onclick="toggleTranslate()" style="display:none">翻译成中文</button>
     </div>
     <button class="manual-btn" id="manual-btn" type="button" onclick="generateManual()">一键生成图文操作手册</button>
-    <div class="manual-note">把字幕里真正的<MASKED_USER_ID_001>提炼成带截图的图文手册，可导出 PDF / Word。视频只在转写完成后 1 小时内还在服务器上，过期要重新转写。</div>
+    <div class="manual-note">把字幕里真正的<MASKED_USER_ID_001>提炼成带截图的图文手册，可导出 PDF / Word。生成好的手册会存在这台手机上，关掉页面也不会消失；换截图和导出文件要在转写后 1 小时内做（那时视频还在服务器上），过期想换截图要重新转写。</div>
     <div class="lines" id="lines"></div>
     <div class="proofread-note" id="proofread-note"></div>
     <div class="summary-box" id="summary-box"><b>三句总结</b><span id="summary-text"></span></div>
@@ -253,7 +253,8 @@ var LS_PUNCT = 'vts.punctuate';
 var LS_RESULT = 'vts.lastResult';
 var LS_JOB = 'vts.pendingJob';
 var LS_HISTORY = 'vts.history';
-var LS_MANUAL_JOB = 'vts.manualJobId';   /* 只存手册任务号，截图 base64 不存本地 */
+var LS_MANUAL_JOB = 'vts.manualJobId';   /* 手册任务号：换截图、导出时还要用它找服务器 */
+var LS_MANUAL_DATA = 'vts.manualData';   /* 生成好的手册全文（步骤+截图）存本地：服务器任务 1 小时就过期、容器一重启就清，存本地才不会过一会儿打开就没了 */
 var HISTORY_MAX = 20;
 var showTimestamps = true;
 function storeGet(k){ try { return window.localStorage.getItem(k); } catch(e) { return null; } }
@@ -761,6 +762,7 @@ function openHistory(idx){
   /* 打开的这条同时成为“上次结果”，刷新后也直接显示它 */
   try { storeSet(LS_RESULT, JSON.stringify(rec)); } catch(e) {}
   renderResult(rec, rec.url || '', { restored: true });
+  restoreManualIfStored();   /* 这条结果之前生成过手册且本地还存着，就一起恢复出来 */
   document.getElementById('result').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 function savePendingJob(jobId, url, title){
@@ -1540,13 +1542,57 @@ function hideManualStatus(){
   var st = document.getElementById('manual-status');
   if(st){ st.className = 'manual-status'; st.textContent = ''; }
 }
+/* ---------- 手册本地保存：生成好就存一份到手机上 ----------
+   服务器那份靠不住（任务 1 小时到期、容器重启就清），之前只存任务号，
+   过一会儿回来就报过期。现在把步骤文字和截图一起存本地，打开页面直接恢复。
+   本地空间不够装下全部截图时，退一步只存文字，截图位置留空，不整份丢掉。 */
+var manualSaveTimer = null;
+function saveManualLocal(){
+  if(!manualSteps.length) return;
+  var payload = {
+    manualJobId: manualJobId,
+    transcribeJobId: currentTranscribeJobId,
+    savedAt: (lastResult && lastResult.savedAt) || null,
+    steps: manualSteps
+  };
+  try {
+    window.localStorage.setItem(LS_MANUAL_DATA, JSON.stringify(payload));
+  } catch(e) {
+    try {
+      var light = {
+        manualJobId: payload.manualJobId,
+        transcribeJobId: payload.transcribeJobId,
+        savedAt: payload.savedAt,
+        steps: manualSteps.map(function(s){
+          return { step: s.step, title: s.title, timestamp: s.timestamp, desc: s.desc, highlight: '', image: '' };
+        })
+      };
+      window.localStorage.setItem(LS_MANUAL_DATA, JSON.stringify(light));
+    } catch(e2) {}
+  }
+}
+function scheduleSaveManualLocal(){
+  clearTimeout(manualSaveTimer);
+  manualSaveTimer = setTimeout(saveManualLocal, 600);
+}
+function loadManualLocal(){
+  try {
+    var d = JSON.parse(storeGet(LS_MANUAL_DATA) || 'null');
+    if(d && Array.isArray(d.steps) && d.steps.length) return d;
+  } catch(e) {}
+  return null;
+}
 function clearManualState(){
   manualJobId = null;
   manualSteps = [];
   manualGenerating = false;
   manualExporting = false;
   manualBusy = {};
+  clearTimeout(manualSaveTimer);
   storeRemove(LS_MANUAL_JOB);
+  /* LS_MANUAL_DATA 不在这里删：它按 savedAt 和转写结果对号，
+     换一条结果时 restoreManualIfStored 对不上就不恢复，
+     切回原来那条历史记录还能把手册找回来 */
   var sec = document.getElementById('manual-section');
   if(sec) sec.classList.remove('show');
   var list = document.getElementById('manual-list');
@@ -1588,11 +1634,23 @@ async function generateManual(){
     manualSteps = normalizeManualSteps(steps);
     hideManualStatus();
     renderManualSteps();
-    if(manualSteps.length) toast('手册生成好了，检查一下再导出');
+    if(manualSteps.length){ saveManualLocal(); toast('手册生成好了，检查一下再导出'); }
   } catch(e) {
     var msg = (e && e.manualMsg) ? e.manualMsg : '生成失败，稍后再试一次';
     manualJobId = null;
     storeRemove(LS_MANUAL_JOB);
+    /* LS_MANUAL_DATA 不能删：这次重新生成失败（比如原视频已过期、服务器返回 410）
+       不该把之前生成好、存在本地的那份手册一起弄丢。本地那份要是和当前这条
+       转写结果对得上（savedAt 一致），就恢复出来继续显示，只提示这次生成失败。 */
+    var local = loadManualLocal();
+    if(local){
+      var mismatch = local.savedAt && lastResult && lastResult.savedAt && local.savedAt !== lastResult.savedAt;
+      if(!mismatch){
+        manualJobId = local.manualJobId || null;
+        manualSteps = normalizeManualSteps(local.steps);
+        renderManualSteps();
+      }
+    }
     showManualStatus(msg, true);
     toast(msg, 4000);
   } finally {
@@ -1618,7 +1676,7 @@ function buildManualCard(st, idx){
   var titleInput = document.createElement('input'); titleInput.type = 'text'; titleInput.className = 'm-title';
   titleInput.value = st.title || '';
   titleInput.setAttribute('aria-label', '步骤标题');
-  titleInput.addEventListener('input', function(){ st.title = titleInput.value; });
+  titleInput.addEventListener('input', function(){ st.title = titleInput.value; scheduleSaveManualLocal(); });
   titleField.appendChild(titleLabel); titleField.appendChild(titleInput);
   card.appendChild(titleField);
 
@@ -1651,19 +1709,9 @@ function buildManualCard(st, idx){
   var descArea = document.createElement('textarea'); descArea.className = 'm-desc';
   descArea.value = st.desc || '';
   descArea.setAttribute('aria-label', '操作说明');
-  descArea.addEventListener('input', function(){ st.desc = descArea.value; });
+  descArea.addEventListener('input', function(){ st.desc = descArea.value; scheduleSaveManualLocal(); });
   descField.appendChild(descLabel); descField.appendChild(descArea);
   card.appendChild(descField);
-
-  var hlField = document.createElement('div'); hlField.className = 'm-field';
-  var hlLabel = document.createElement('label'); hlLabel.textContent = '参数 / 代码';
-  var hlInput = document.createElement('input'); hlInput.type = 'text'; hlInput.className = 'm-highlight';
-  hlInput.value = st.highlight || '';
-  hlInput.placeholder = '涉及的参数、快捷键或代码，没有就留空';
-  hlInput.setAttribute('aria-label', '参数或代码');
-  hlInput.addEventListener('input', function(){ st.highlight = hlInput.value; });
-  hlField.appendChild(hlLabel); hlField.appendChild(hlInput);
-  card.appendChild(hlField);
 
   return card;
 }
@@ -1686,6 +1734,7 @@ function renderManualSteps(){
 }
 function deleteManualStep(idx){
   manualSteps.splice(idx, 1);
+  if(manualSteps.length) saveManualLocal(); else { storeRemove(LS_MANUAL_DATA); }
   renderManualSteps();
   toast('已删除这一步');
 }
@@ -1730,6 +1779,7 @@ async function recaptureStep(idx, delta){
     }
     st.timestamp = (typeof out.data.timestamp === 'number') ? out.data.timestamp : nt;
     if(out.data.image) st.image = out.data.image;
+    saveManualLocal();
     toast('已换成 ' + fmtTime(st.timestamp) + ' 处的画面');
   } catch(e) {
     var msg = (e && e.manualMsg) ? e.manualMsg : '重截失败，稍后再试';
@@ -1747,7 +1797,6 @@ function syncManualFromDom(){
     if(!st) return;
     var t = card.querySelector('.m-title'); if(t) st.title = t.value;
     var d = card.querySelector('.m-desc'); if(d) st.desc = d.value;
-    var h = card.querySelector('.m-highlight'); if(h) st.highlight = h.value;
   });
 }
 function filenameFromDisposition(cd){
@@ -1771,7 +1820,7 @@ async function exportManual(format){
   var payload = {
     manual_job_id: manualJobId,
     steps: manualSteps.map(function(s, i){
-      return { step: i + 1, title: s.title || '', desc: s.desc || '', highlight: s.highlight || '' };
+      return { step: i + 1, title: s.title || '', desc: s.desc || '', highlight: '' };
     }),
     format: format
   };
@@ -1807,11 +1856,26 @@ async function exportManual(format){
     setExportBtns(false);
   }
 }
-/* 刷新恢复：本地只存了 manual_job_id，试着轮询一次把卡片拿回来；
-   恢复不到（任务过期）就清掉存的 id 并提示重新生成 */
+/* 刷新恢复：先看本地存的手册全文——存了就直接恢复，不依赖服务器，
+   服务器任务过期也不影响看和改；本地没有才退回按任务号去服务器问一次，
+   问不到（任务过期）就清掉并提示重新生成 */
 async function restoreManualIfStored(){
+  if(!lastResult) return;
+  var local = loadManualLocal();
+  if(local){
+    /* 本地这份是给另一条转写结果存的，就不往当前结果上贴；
+       也不删——切回原来那条时还要靠它恢复 */
+    var mismatch = local.savedAt && lastResult.savedAt && local.savedAt !== lastResult.savedAt;
+    if(mismatch) return;
+    manualJobId = local.manualJobId || storeGet(LS_MANUAL_JOB);
+    if(local.transcribeJobId) currentTranscribeJobId = local.transcribeJobId;
+    manualSteps = normalizeManualSteps(local.steps);
+    hideManualStatus();
+    renderManualSteps();
+    return;
+  }
   var mid = storeGet(LS_MANUAL_JOB);
-  if(!mid || !lastResult) return;
+  if(!mid) return;
   manualJobId = mid;
   showManualStatus('正在恢复上次生成的手册…', false);
   try {
@@ -1819,6 +1883,7 @@ async function restoreManualIfStored(){
     manualSteps = normalizeManualSteps(steps);
     hideManualStatus();
     renderManualSteps();
+    if(manualSteps.length) saveManualLocal();
   } catch(e) {
     storeRemove(LS_MANUAL_JOB);
     manualJobId = null;
