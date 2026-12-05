@@ -2063,9 +2063,13 @@ MANUAL_STEPS_SYSTEM = (
     "你是一位教程拆解助手。用户给你一段视频教程的字幕，每行前面是该段的开始时间（秒）。"
     "请只提炼真正的操作步骤，过滤开场白、寒暄、广告、重复和感想。"
     "只返回一个 JSON 数组，不要任何解释、不要 markdown 代码块："
-    "[{\"step\": 1, \"title\": \"简短步骤标题\", \"timestamp\": 12.0, "
+    "[{\"step\": 1, \"title\": \"简短步骤标题\", \"timestamp\": 12.0, \"pos\": 0.5, "
     "\"desc\": \"一两句话的操作说明\", \"highlight\": \"涉及的参数、快捷键或代码，没有就填空字符串\"}]。"
     "规则：最多 12 步；timestamp 必须是下面字幕里某一段的 start 值，不要编造；"
+    "pos 是这个步骤在它所在那段字幕文字里的相对位置：0 表示这段开头就提到，1 表示这段结尾才提到，"
+    "按步骤在文字里出现的位置估算（比如提到在段落文字一半处就填 0.5）；"
+    "注意：说话人经常先说、后演示，画面上的操作往往比提到它晚几秒到二十秒，"
+    "所以 pos 要按操作实际在段落里出现的位置估，不要一律填 0；"
     "步骤按时间顺序；title 不超过 12 个字；desc 只写怎么做，不写为什么。"
 )
 
@@ -2141,14 +2145,57 @@ def _strip_json_fences(text: str) -> str:
     return text.strip("`").strip()
 
 
+def _split_segments(segments: list[dict]) -> list[dict]:
+    """Split long transcript segments into sentences with interpolated
+    start times, so the step model gets finer time anchors.
+
+    Whisper merges minutes of narration into a handful of 25-35s
+    segments; a step anchored to such a segment can land 20s away from
+    its on-screen demo (measured 2026-12-05 on the Codex tutorial).
+    Narration runs roughly linearly inside a segment, so a sentence's
+    start is estimated by its character offset within the segment.
+    Segments without sentence punctuation pass through unchanged.
+    """
+    out = []
+    for s in segments:
+        text = str(s.get("text", "")).strip()
+        start = float(s.get("start", 0))
+        end = float(s.get("end", start))
+        parts, buf = [], ""
+        for ch in text:
+            buf += ch
+            if ch in "。！？；":
+                parts.append(buf)
+                buf = ""
+        if buf.strip():
+            parts.append(buf)
+        if len(parts) <= 1:
+            out.append({"start": round(start, 1), "text": text})
+            continue
+        total = sum(len(p) for p in parts) or 1
+        used = 0
+        for p in parts:
+            out.append({"start": round(start + (used / total) * (end - start), 1),
+                        "text": p.strip()})
+            used += len(p)
+    return out
+
+
 def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[dict] | None:
     """Parse the model's JSON array into validated steps, or None if unusable.
 
-    Timestamps are snapped to the nearest segment start (the model was told
-    to pick one, but it sometimes drifts); out-of-range values are clamped.
-    Steps are re-sorted by time and renumbered 1..n. An empty list is a
-    valid result (the video simply has no real steps); None means the
-    model output could not be parsed at all.
+    Timestamps are interpolated inside their segment, not snapped to the
+    segment start: the model returns `pos` (0-1, where in the segment's
+    text the step is described) and ts = seg_start + pos * seg_len.
+    This matters because the on-screen demo lags the narration by 10-20s
+    in tutorial videos (measured 2026-12-05 on the Codex tutorial: step
+    timestamps taken from segment starts showed the previous step's
+    screen). Items without a valid `pos` fall back to the old behaviour
+    (snap to the nearest segment start). Out-of-range values are clamped,
+    steps closer than 3s are spread apart (two steps must not share one
+    frame), then steps are re-sorted by time and renumbered 1..n. An
+    empty list is a valid result (the video simply has no real steps);
+    None means the model output could not be parsed at all.
     """
     try:
         data = json.loads(_strip_json_fences(content))
@@ -2173,7 +2220,20 @@ def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[di
         except (TypeError, ValueError):
             continue
         ts = max(0.0, min(duration, ts))
-        if starts:
+        pos = item.get("pos")
+        try:
+            pos = float(pos) if pos is not None else None
+        except (TypeError, ValueError):
+            pos = None
+        if pos is not None and starts:
+            pos = max(0.0, min(1.0, pos))
+            # Segment containing ts: largest start <= ts.
+            seg_idx = max(i for i, s in enumerate(starts) if s <= ts) if any(s <= ts for s in starts) else 0
+            seg_start = starts[seg_idx]
+            seg_end = starts[seg_idx + 1] if seg_idx + 1 < len(starts) else duration
+            ts = seg_start + pos * max(0.0, seg_end - seg_start)
+            ts = max(0.0, min(duration, ts))
+        elif starts:
             ts = min(starts, key=lambda s: abs(s - ts))
         steps.append({
             "step": 0,  # renumbered below
@@ -2182,6 +2242,11 @@ def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[di
             "desc": desc,
             "highlight": str(item.get("highlight") or ""),
         })
+    steps.sort(key=lambda s: s["timestamp"])
+    # Two steps must not share one frame: spread steps closer than 3s.
+    for i in range(1, len(steps)):
+        if steps[i]["timestamp"] - steps[i - 1]["timestamp"] < 3.0:
+            steps[i]["timestamp"] = round(min(duration, steps[i - 1]["timestamp"] + 3.0), 1)
     steps.sort(key=lambda s: s["timestamp"])
     steps = steps[:MANUAL_MAX_STEPS]
     for i, st in enumerate(steps, 1):
@@ -2196,8 +2261,11 @@ def _extract_steps(segments: list[dict], title: str, duration: float, api_key: s
     steps) or None when the model never returned usable JSON. Reuses the
     proofreader's model, budget pacing and 429 retries via _groq_chat.
     """
+    # Split long segments into sentences so the model anchors each step
+    # to a ~5s window instead of a 30s one (see _split_segments).
+    fine_segments = _split_segments(segments)
     lines = "\n".join(
-        f"[{float(s.get('start', 0)):.1f}] {s.get('text', '')}" for s in segments
+        f"[{float(s.get('start', 0)):.1f}] {s.get('text', '')}" for s in fine_segments
     )
     if len(lines) > 15000:
         # Very long video: keep the head of the transcript so the request
@@ -2209,7 +2277,7 @@ def _extract_steps(segments: list[dict], title: str, duration: float, api_key: s
         content = _groq_chat(MANUAL_STEPS_SYSTEM, user, api_key, max_tokens=4096)
         if content is None:
             continue
-        steps = _parse_steps(content, duration, segments)
+        steps = _parse_steps(content, duration, fine_segments)
         if steps is not None:
             return steps
     return None
