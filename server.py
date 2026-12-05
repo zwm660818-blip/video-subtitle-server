@@ -12,10 +12,13 @@ The Groq API key comes ONLY from the GROQ_API_KEY environment variable.
 No secret is stored in this code.
 """
 
+import base64
+import io
 import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -24,12 +27,12 @@ import time
 import uuid
 from collections import Counter
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1505,6 +1508,7 @@ def _fill_transcript_gaps(primary: list[dict], secondary: list[dict], gap_thresh
 def do_transcribe(
     url: str, mode: str, api_key: str, on_stage=None, annotate: bool = False, punctuate: bool = True,
     local_file: str | None = None, local_title: str | None = None,
+    keep_video_dir: Path | None = None,
 ) -> dict:
     """Run the whole pipeline in a worker thread. Returns the response dict.
 
@@ -1515,6 +1519,13 @@ def do_transcribe(
     local_file: when set, the video/audio is already on disk (user upload),
     so parse/download are skipped and the job starts at the audio stage.
     local_title is the display title for an upload (its filename).
+
+    keep_video_dir: when set, the video file is kept there after the job
+    (link jobs: copied to <dir>/video.mp4; upload jobs: the uploaded file
+    itself) and the result carries _video_path/_video_dir, so the manual
+    (图文操作手册) feature can screenshot it later. The caller owns the
+    dir and must delete it when the job expires. When None, the video is
+    deleted with the temp dir, as before.
     """
     # Stage marks -> per-stage seconds, returned as "timings" and printed to
     # the log, so "where did the time go" is a fact, not a guess.
@@ -1677,7 +1688,27 @@ def do_transcribe(
                 s["text"] = _to_simplified(s.get("text", ""))
         stage_seconds = timings()
         print(f"[timing] {stage_seconds} total={sum(stage_seconds.values()):.1f}s", flush=True)
-        return {
+        # Keep the video for the manual feature: copy it out of the temp
+        # dir before the `with` block deletes it. A failed copy is not
+        # fatal to the transcription -- the manual feature is simply
+        # unavailable for this job, and the caller cleans the dir.
+        kept_path: str | None = None
+        kept_dir: str | None = None
+        if keep_video_dir is not None:
+            try:
+                if local_file is not None:
+                    kept_path = str(video_path)
+                    kept_dir = str(Path(video_path).parent)
+                else:
+                    keep_video_dir.mkdir(parents=True, exist_ok=True)
+                    kept_path = str(keep_video_dir / "video.mp4")
+                    kept_dir = str(keep_video_dir)
+                    shutil.copyfile(video_path, kept_path)
+            except Exception as exc:
+                print(f"[keep-video] copy failed: {exc}", flush=True)
+                kept_path = None
+                kept_dir = None
+        result = {
             "title": title,
             "duration": round(duration, 1),
             "language": detected_lang or "",
@@ -1686,6 +1717,10 @@ def do_transcribe(
             "proofread": proofread_stats,
             "timings": stage_seconds,
         }
+        if kept_path is not None:
+            result["_video_path"] = kept_path
+            result["_video_dir"] = kept_dir
+        return result
 
 
 # ---------------------------------------------------------------- jobs
@@ -1710,9 +1745,19 @@ def _run_job(job_id: str, url: str, mode: str, api_key: str, annotate: bool = Fa
                 job["stage"] = name
 
     try:
-        result = do_transcribe(url, mode, api_key, on_stage=on_stage, annotate=annotate, punctuate=punctuate)
+        job_dir = Path(tempfile.mkdtemp(prefix="vts-job-"))
+        try:
+            result = do_transcribe(url, mode, api_key, on_stage=on_stage, annotate=annotate, punctuate=punctuate,
+                                   keep_video_dir=job_dir)
+        except Exception:
+            # Transcription failed: nothing to keep, drop the dir.
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
         with jobs_lock:
             jobs[job_id] = {"status": "done", "stage": "done", **result}
+        if "_video_path" not in result:
+            # Video copy failed: the dir only holds a partial download.
+            shutil.rmtree(job_dir, ignore_errors=True)
     except PipelineError as exc:
         with jobs_lock:
             jobs[job_id] = {
@@ -1744,6 +1789,7 @@ def _run_file_job(job_id: str, file_path: str, filename: str, mode: str, api_key
             "", mode, api_key, on_stage=on_stage,
             annotate=annotate, punctuate=punctuate,
             local_file=file_path, local_title=title,
+            keep_video_dir=Path(file_path).parent,
         )
         with jobs_lock:
             jobs[job_id] = {"status": "done", "stage": "done", **result}
@@ -1760,12 +1806,21 @@ def _run_file_job(job_id: str, file_path: str, filename: str, mode: str, api_key
                 "error": f"服务器内部出错: {exc}", "step": "server",
             }
     finally:
-        try:
-            parent = Path(file_path).parent
-            Path(file_path).unlink(missing_ok=True)
-            parent.rmdir()
-        except Exception:
-            pass
+        # Delete the upload only when the job did NOT keep it: on success
+        # the video stays in its dir (with _video_path recorded) so the
+        # manual feature can screenshot it; _cleanup_jobs removes the dir
+        # when the job expires. On failure there is nothing to keep.
+        keep = False
+        with jobs_lock:
+            job = jobs.get(job_id)
+            keep = bool(job and job.get("_video_path"))
+        if not keep:
+            try:
+                parent = Path(file_path).parent
+                Path(file_path).unlink(missing_ok=True)
+                parent.rmdir()
+            except Exception:
+                pass
 
 
 def _cleanup_jobs() -> None:
@@ -1775,8 +1830,20 @@ def _cleanup_jobs() -> None:
             jid for jid, job in jobs.items()
             if now - job.get("created_at", now) > JOB_TTL_SECONDS
         ]
+        # A manual job dies with its source job: its screenshots live in
+        # the source job's dir, so the video is gone with it.
+        for jid in list(jobs):
+            src = jobs[jid].get("_source_job_id")
+            if src and src in stale and jid not in stale:
+                stale.append(jid)
+        dirs = set()
         for jid in stale:
+            d = jobs[jid].get("_video_dir")
+            if d:
+                dirs.add(d)
             del jobs[jid]
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- routes
@@ -1969,9 +2036,580 @@ async def job_status(job_id: str):
             },
         )
     with jobs_lock:
-        snapshot = dict(jobs[job_id])
+        snapshot = {
+            k: v for k, v in jobs[job_id].items()
+            if not k.startswith("_")  # _video_path/_video_dir are server-side only
+        }
     snapshot.pop("created_at", None)
     return JSONResponse(status_code=200, content=snapshot)
+
+
+# ---------------------------------------------------------------- manual: 图文操作手册
+# One-click tutorial manual from a finished transcription job.
+#
+# The video only lives on disk while its source job is alive (1h TTL):
+# do_transcribe keeps it in the job dir, _cleanup_jobs deletes the dir
+# with the job. So every manual call first checks the video is still
+# there and answers 410 ("视频已过期清理") when it is not.
+# Screenshots live in <job dir>/shots/ and are returned as Base64 data
+# URIs inside the manual job (never as bare URLs: the container restarts
+# and the URL dies with it). Export reads the same files from disk by
+# step number -- the frontend never sends a server path.
+
+MANUAL_MAX_STEPS = 12
+MANUAL_SHOT_WIDTH = 1000
+MANUAL_FONT_PATH = Path(__file__).resolve().parent / "fonts" / "NotoSansSC-VF.ttf"
+MANUAL_STEPS_SYSTEM = (
+    "你是一位教程拆解助手。用户给你一段视频教程的字幕，每行前面是该段的开始时间（秒）。"
+    "请只提炼真正的操作步骤，过滤开场白、寒暄、广告、重复和感想。"
+    "只返回一个 JSON 数组，不要任何解释、不要 markdown 代码块："
+    "[{\"step\": 1, \"title\": \"简短步骤标题\", \"timestamp\": 12.0, "
+    "\"desc\": \"一两句话的操作说明\", \"highlight\": \"涉及的参数、快捷键或代码，没有就填空字符串\"}]。"
+    "规则：最多 12 步；timestamp 必须是下面字幕里某一段的 start 值，不要编造；"
+    "步骤按时间顺序；title 不超过 12 个字；desc 只写怎么做，不写为什么。"
+)
+
+
+def _groq_chat(system: str, user: str, api_key: str, max_tokens: int = 4096) -> str | None:
+    """One chat completion, with the same 429 retry + token-budget pacing
+    as _proofread_batch. Returns the message content, or None on failure.
+
+    The estimate is capped at 7500: _wait_for_chat_budget loops forever
+    (and then crashes on an empty log) when the estimate alone exceeds
+    the 7900 limit, and a 429 retry is the backstop for a bad estimate.
+    """
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": CHROME_UA,
+        "Content-Type": "application/json",
+    }
+    est = min(int((len(system) + len(user)) / 1.5) + 1200, 7500)
+    for attempt in range(4):
+        _wait_for_chat_budget(est)
+        try:
+            resp = httpx.post(
+                GROQ_CHAT_URL,
+                headers=headers,
+                json={
+                    "model": PROOFREAD_MODEL,
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    "temperature": 0,
+                    "max_tokens": max_tokens,
+                },
+                timeout=httpx.Timeout(120.0, connect=10.0),
+            )
+        except Exception:
+            return None
+        if resp.status_code == 429:
+            wait = 65
+            try:
+                retry_after = int(resp.headers.get("retry-after", "0"))
+                if 0 < retry_after <= 120:
+                    wait = retry_after
+            except ValueError:
+                pass
+            if attempt < 3:
+                time.sleep(wait)
+                continue
+            return None
+        if resp.status_code != 200:
+            return None
+        try:
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"]
+        except Exception:
+            return None
+        try:
+            spent = int(data.get("usage", {}).get("total_tokens") or 0)
+        except Exception:
+            spent = 0
+        with _CHAT_TOKEN_LOCK:
+            _CHAT_TOKEN_LOG.append((time.monotonic(), spent or est))
+        return content
+    return None
+
+
+def _strip_json_fences(text: str) -> str:
+    """Drop a ```json ... ``` wrapper (and stray backticks) from model output."""
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*(.*?)\s*```", text, re.S)
+    if m:
+        return m.group(1).strip()
+    return text.strip("`").strip()
+
+
+def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[dict] | None:
+    """Parse the model's JSON array into validated steps, or None if unusable.
+
+    Timestamps are snapped to the nearest segment start (the model was told
+    to pick one, but it sometimes drifts); out-of-range values are clamped.
+    Steps are re-sorted by time and renumbered 1..n. An empty list is a
+    valid result (the video simply has no real steps); None means the
+    model output could not be parsed at all.
+    """
+    try:
+        data = json.loads(_strip_json_fences(content))
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list):
+        return None
+    starts = sorted(
+        float(s.get("start", 0)) for s in segments
+        if isinstance(s.get("start"), (int, float))
+    )
+    steps = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "")).strip()
+        desc = str(item.get("desc", "")).strip()
+        if not title or not desc:
+            continue
+        try:
+            ts = float(item.get("timestamp"))
+        except (TypeError, ValueError):
+            continue
+        ts = max(0.0, min(duration, ts))
+        if starts:
+            ts = min(starts, key=lambda s: abs(s - ts))
+        steps.append({
+            "step": 0,  # renumbered below
+            "title": title[:24],
+            "timestamp": round(ts, 1),
+            "desc": desc,
+            "highlight": str(item.get("highlight") or ""),
+        })
+    steps.sort(key=lambda s: s["timestamp"])
+    steps = steps[:MANUAL_MAX_STEPS]
+    for i, st in enumerate(steps, 1):
+        st["step"] = i
+    return steps
+
+
+def _extract_steps(segments: list[dict], title: str, duration: float, api_key: str) -> list[dict] | None:
+    """Ask the chat model to pull concrete operation steps out of the transcript.
+
+    Returns the validated step list (possibly [] when the video has no real
+    steps) or None when the model never returned usable JSON. Reuses the
+    proofreader's model, budget pacing and 429 retries via _groq_chat.
+    """
+    lines = "\n".join(
+        f"[{float(s.get('start', 0)):.1f}] {s.get('text', '')}" for s in segments
+    )
+    if len(lines) > 15000:
+        # Very long video: keep the head of the transcript so the request
+        # stays inside the free-tier token window. Steps past the cut are
+        # lost, but the call itself stays reliable.
+        lines = lines[:15000]
+    user = f"视频标题：{title}\n视频时长：{duration:.0f} 秒\n字幕：\n{lines}"
+    for _ in range(2):
+        content = _groq_chat(MANUAL_STEPS_SYSTEM, user, api_key, max_tokens=4096)
+        if content is None:
+            continue
+        steps = _parse_steps(content, duration, segments)
+        if steps is not None:
+            return steps
+    return None
+
+
+def _capture_frame(video_path: str, ts: float, out_path: Path, width: int = MANUAL_SHOT_WIDTH) -> None:
+    """Grab one frame at ts seconds, scaled to `width` px wide.
+
+    Accurate seek: fast-seek to 3s before the target (keyframe), then
+    decode exactly 3s. A plain -ss before -i lands on a keyframe and can
+    be seconds off the moment the narrator actually clicks.
+    """
+    ts = max(0.0, float(ts))
+    if ts >= 3:
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-ss", f"{ts - 3:.3f}", "-i", str(video_path),
+            "-ss", "3", "-frames:v", "1",
+            "-vf", f"scale={width}:-1", "-q:v", "3", str(out_path),
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(video_path), "-ss", f"{ts:.3f}",
+            "-frames:v", "1",
+            "-vf", f"scale={width}:-1", "-q:v", "3", str(out_path),
+        ]
+    _run(cmd, "manual", "截取画面")
+
+
+def _run_manual_job(manual_id: str, source_id: str, api_key: str) -> None:
+    """Background worker: extract steps, then screenshot each one."""
+    def on_stage(name: str):
+        with jobs_lock:
+            job = jobs.get(manual_id)
+            if job is not None:
+                job["stage"] = name
+
+    try:
+        with jobs_lock:
+            src = jobs.get(source_id)
+        if src is None or src.get("status") != "done":
+            raise PipelineError("manual", "原视频任务不存在或已过期")
+        video_path = src.get("_video_path") or ""
+        video_dir = src.get("_video_dir") or ""
+        if not video_path or not Path(video_path).exists():
+            raise PipelineError("manual", "视频已过期清理，请重新转写")
+        segments = src.get("segments") or []
+        duration = float(src.get("duration") or 0)
+        title = src.get("title") or ""
+        on_stage("extract")
+        steps = _extract_steps(segments, title, duration, api_key)
+        if steps is None:
+            raise PipelineError("manual", "提炼步骤失败（大模型没返回可用结果），请重试")
+        on_stage("shots")
+        shots_dir = Path(video_dir) / "shots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        for st in steps:
+            out = shots_dir / f"step-{st['step']}.jpg"
+            try:
+                _capture_frame(video_path, float(st["timestamp"]), out)
+                st["image"] = "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode()
+            except Exception as exc:
+                print(f"[manual] shot step {st['step']} failed: {exc}", flush=True)
+                st["image"] = ""
+        with jobs_lock:
+            job = jobs.get(manual_id)
+            if job is not None:
+                job.update({
+                    "status": "done", "stage": "done",
+                    "title": title, "duration": duration, "steps": steps,
+                })
+    except PipelineError as exc:
+        with jobs_lock:
+            job = jobs.get(manual_id)
+            if job is not None:
+                job.update({
+                    "status": "error", "stage": "error",
+                    "error": exc.message, "step": exc.step,
+                })
+    except Exception as exc:
+        with jobs_lock:
+            job = jobs.get(manual_id)
+            if job is not None:
+                job.update({
+                    "status": "error", "stage": "error",
+                    "error": f"服务器内部出错: {exc}", "step": "manual",
+                })
+
+
+@app.post("/manual/generate")
+async def manual_generate(request: Request):
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "请求不是有效的 JSON", "step": "input"},
+        )
+    job_id = (body.get("job_id") or "").strip()
+    api_key = os.environ.get("GROQ" + "_API_KEY", "")
+    if not api_key:
+        return JSONResponse(
+            status_code=500,
+            content={
+                "ok": False,
+                "error": "服务器没有设置 GROQ_API_KEY，请在部署平台的环境变量里添加后再试",
+                "step": "config",
+            },
+        )
+    _cleanup_jobs()
+    with jobs_lock:
+        src = jobs.get(job_id)
+    if src is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "原视频任务不存在或已过期", "step": "input"},
+        )
+    if src.get("status") != "done":
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "原视频还没转完，等转写完成再生成手册", "step": "input"},
+        )
+    video_path = src.get("_video_path") or ""
+    if not video_path or not Path(video_path).exists():
+        return JSONResponse(
+            status_code=410,
+            content={"ok": False, "error": "视频已过期清理，请重新转写或重新上传后再生成手册", "step": "manual"},
+        )
+    manual_id = "m" + uuid.uuid4().hex[:11]
+    with jobs_lock:
+        jobs[manual_id] = {
+            "status": "processing", "stage": "extract",
+            "created_at": time.time(),
+            "_source_job_id": job_id,
+            "_video_path": video_path,
+            "_video_dir": src.get("_video_dir", ""),
+        }
+        # Generating a manual means the user is actively using this video:
+        # give the source job a fresh hour so it can't expire mid-edit.
+        jobs[job_id]["created_at"] = time.time()
+    thread = threading.Thread(
+        target=_run_manual_job, args=(manual_id, job_id, api_key), daemon=True
+    )
+    thread.start()
+    return JSONResponse(
+        status_code=202,
+        content={"manual_job_id": manual_id, "status": "processing"},
+    )
+
+
+@app.post("/manual/recapture")
+async def manual_recapture(request: Request):
+    """Re-shoot one step's frame at a new timestamp (the +/-2s nudge)."""
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "请求不是有效的 JSON", "step": "input"},
+        )
+    manual_id = (body.get("manual_job_id") or "").strip()
+    try:
+        step_no = int(body.get("step"))
+        ts = float(body.get("timestamp"))
+    except (TypeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "step 和 timestamp 不对", "step": "input"},
+        )
+    _cleanup_jobs()
+    with jobs_lock:
+        job = jobs.get(manual_id)
+    if job is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "手册任务不存在或已过期", "step": "input"},
+        )
+    if job.get("status") != "done":
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "手册还没生成完", "step": "input"},
+        )
+    steps = job.get("steps") or []
+    idx = next((i for i, s in enumerate(steps) if s.get("step") == step_no), None)
+    if idx is None:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "找不到这一步", "step": "input"},
+        )
+    duration = float(job.get("duration") or 0)
+    if not 0 <= ts <= duration:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "时间点超出视频时长", "step": "input"},
+        )
+    video_path = job.get("_video_path") or ""
+    if not video_path or not Path(video_path).exists():
+        return JSONResponse(
+            status_code=410,
+            content={"ok": False, "error": "视频已过期清理，请重新转写后再生成手册", "step": "manual"},
+        )
+    shots_dir = Path(job.get("_video_dir") or "") / "shots"
+    out = shots_dir / f"step-{step_no}.jpg"
+    try:
+        _capture_frame(video_path, ts, out)
+        image = "data:image/jpeg;base64," + base64.b64encode(out.read_bytes()).decode()
+    except PipelineError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": exc.message, "step": exc.step},
+        )
+    with jobs_lock:
+        job = jobs.get(manual_id)
+        if job is None:
+            return JSONResponse(
+                status_code=410,
+                content={"ok": False, "error": "手册任务已过期", "step": "manual"},
+            )
+        job["steps"][idx]["timestamp"] = round(ts, 1)
+        job["steps"][idx]["image"] = image
+        src_id = job.get("_source_job_id")
+        if src_id and src_id in jobs:
+            jobs[src_id]["created_at"] = time.time()
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "step": step_no, "timestamp": round(ts, 1), "image": image},
+    )
+
+
+def _build_manual_pdf(title: str, steps: list[dict], shots_dir: Path) -> bytes:
+    """Build the manual as a real PDF (ReportLab + bundled CJK font).
+
+    ReportLab is pure Python: WeasyPrint needs system libs and Puppeteer
+    needs Chromium, neither of which fits the free container. The font
+    file ships in the repo (fonts/NotoSansSC-VF.ttf) because the server
+    has no system Chinese fonts at all.
+    """
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import (
+        Image as RLImage, KeepTogether, Paragraph, SimpleDocTemplate, Spacer,
+    )
+    from xml.sax.saxutils import escape as _xml_escape
+
+    if not MANUAL_FONT_PATH.exists():
+        raise PipelineError("manual", "服务器缺少中文字体文件，PDF 导出暂不可用")
+    if "NotoSansSC" not in pdfmetrics.getRegisteredFontNames():
+        pdfmetrics.registerFont(TTFont("NotoSansSC", str(MANUAL_FONT_PATH)))
+    title_style = ParagraphStyle("ManualTitle", fontName="NotoSansSC", fontSize=18, leading=24, spaceAfter=12)
+    h_style = ParagraphStyle("ManualH", fontName="NotoSansSC", fontSize=13, leading=18, spaceBefore=10, spaceAfter=6)
+    body_style = ParagraphStyle("ManualBody", fontName="NotoSansSC", fontSize=11, leading=16, spaceAfter=6)
+    hl_style = ParagraphStyle(
+        "ManualHl", fontName="NotoSansSC", fontSize=10, leading=14,
+        backColor="#f2f2f2", borderPadding=(6, 6, 6), spaceAfter=6,
+    )
+    max_w = A4[0] - 144  # 72pt margins each side
+    story = [Paragraph(_xml_escape(title), title_style)]
+    for st in steps:
+        block = [Paragraph(
+            _xml_escape(f"步骤 {st['step']}：{st['title']}"), h_style,
+        )]
+        img_path = shots_dir / f"step-{st['step']}.jpg"
+        if img_path.exists():
+            from PIL import Image as PILImage
+            with PILImage.open(img_path) as im:
+                iw, ih = im.size
+            scale = min(1.0, max_w / iw)
+            block.append(RLImage(str(img_path), width=iw * scale, height=ih * scale))
+            block.append(Spacer(1, 6))
+        if st.get("desc"):
+            block.append(Paragraph(_xml_escape(st["desc"]), body_style))
+        if st.get("highlight"):
+            block.append(Paragraph(_xml_escape(st["highlight"]), hl_style))
+        story.append(KeepTogether(block))
+    buf = io.BytesIO()
+
+    def _hf(canvas, doc):
+        canvas.saveState()
+        canvas.setFont("NotoSansSC", 9)
+        canvas.setFillGray(0.5)
+        canvas.drawString(72, A4[1] - 40, title)
+        canvas.drawRightString(A4[0] - 72, A4[1] - 40, "图文操作手册")
+        canvas.drawCentredString(A4[0] / 2, 36, f"第 {canvas.getPageNumber()} 页")
+        canvas.restoreState()
+
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4, leftMargin=72, rightMargin=72, topMargin=56, bottomMargin=56,
+        title=title, author="视频转字幕",
+    )
+    doc.build(story, onFirstPage=_hf, onLaterPages=_hf)
+    return buf.getvalue()
+
+
+def _build_manual_docx(title: str, steps: list[dict], shots_dir: Path) -> bytes:
+    """Build the manual as an editable .docx (python-docx, pure Python)."""
+    from docx import Document
+    from docx.shared import Inches
+
+    doc = Document()
+    doc.add_heading(title, level=0)
+    for st in steps:
+        doc.add_heading(f"步骤 {st['step']}：{st['title']}", level=1)
+        img_path = shots_dir / f"step-{st['step']}.jpg"
+        if img_path.exists():
+            doc.add_picture(str(img_path), width=Inches(6))
+        if st.get("desc"):
+            doc.add_paragraph(st["desc"])
+        if st.get("highlight"):
+            p = doc.add_paragraph()
+            run = p.add_run(st["highlight"])
+            run.font.name = "Consolas"
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+@app.post("/manual/export")
+async def manual_export(request: Request):
+    """Export the user-edited steps as a PDF or .docx file download.
+
+    The frontend sends the edited text + step numbers only. Screenshots
+    come from the job dir on disk (by step number) -- a frontend-supplied
+    server path would be a path-traversal hole.
+    """
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "请求不是有效的 JSON", "step": "input"},
+        )
+    manual_id = (body.get("manual_job_id") or "").strip()
+    fmt = (body.get("format") or "pdf").strip().lower()
+    if fmt not in ("pdf", "docx"):
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "format 只能是 pdf 或 docx", "step": "input"},
+        )
+    _cleanup_jobs()
+    with jobs_lock:
+        job = jobs.get(manual_id)
+    if job is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "error": "手册任务不存在或已过期", "step": "input"},
+        )
+    if job.get("status") != "done":
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "手册还没生成完", "step": "input"},
+        )
+    steps_in = body.get("steps")
+    if not isinstance(steps_in, list) or not steps_in:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "步骤为空，没什么可导出的", "step": "input"},
+        )
+    steps = []
+    for s in steps_in:
+        if not isinstance(s, dict):
+            continue
+        try:
+            n = int(s.get("step"))
+        except (TypeError, ValueError):
+            continue
+        steps.append({
+            "step": n,
+            "title": str(s.get("title", "")).strip(),
+            "desc": str(s.get("desc", "")).strip(),
+            "highlight": str(s.get("highlight", "") or ""),
+        })
+    if not steps:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": "步骤为空，没什么可导出的", "step": "input"},
+        )
+    shots_dir = Path(job.get("_video_dir") or "") / "shots"
+    title = job.get("title") or "视频操作手册"
+    safe = re.sub(r"[^\w\-]+", "_", title, flags=re.UNICODE).strip("_")[:40] or "manual"
+    try:
+        if fmt == "pdf":
+            data = _build_manual_pdf(title, steps, shots_dir)
+            filename = f"{safe}-操作手册.pdf"
+            media = "application/pdf"
+        else:
+            data = _build_manual_docx(title, steps, shots_dir)
+            filename = f"{safe}-操作手册.docx"
+            media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    except PipelineError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "error": exc.message, "step": exc.step},
+        )
+    return Response(
+        content=data, media_type=media,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
 
 
 # ---------------------------------------------------------------- translate

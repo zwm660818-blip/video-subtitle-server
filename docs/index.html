@@ -92,6 +92,30 @@
   .srv-status::before{ content:''; display:inline-block; width:7px; height:7px; border-radius:999px; background:#f59e0b; margin-right:6px; vertical-align:1px; }
   .srv-status.ready::before{ background:#16a34a; }
 
+  .manual-btn{ width:100%; margin-top:4px; border:1.5px solid #2563eb; background:#eff6ff; color:#2563eb; border-radius:10px; padding:11px 10px; font-size:14px; font-weight:700; cursor:pointer; line-height:1.5; }
+  .manual-btn:disabled{ opacity:.65; cursor:default; }
+  .manual-note{ font-size:12px; color:#9ca3af; margin-top:8px; line-height:1.6; }
+  .manual-sec{ display:none; } .manual-sec.show{ display:block; }
+  .manual-status{ display:none; font-size:13px; color:#6b7280; line-height:1.65; }
+  .manual-status.show{ display:block; }
+  .manual-status.err{ color:#b91c1c; }
+  .m-step{ background:#f9fafb; border:1px solid #eef0f2; border-radius:12px; padding:12px; margin-bottom:12px; }
+  .m-step:last-child{ margin-bottom:0; }
+  .m-step-head{ display:flex; align-items:center; gap:8px; margin-bottom:10px; }
+  .m-num{ width:24px; height:24px; border-radius:999px; background:#2563eb; color:#fff; display:grid; place-items:center; font-size:12.5px; font-weight:800; flex-shrink:0; }
+  .m-time{ font-size:12.5px; color:#2563eb; font-weight:700; font-variant-numeric:tabular-nums; }
+  .m-field{ margin-bottom:10px; }
+  .m-field input, .m-field textarea{ width:100%; border:1.5px solid #e5e7eb; background:#fff; border-radius:10px; padding:9px 11px; font-size:13.5px; color:#111827; font-family:inherit; }
+  .m-field textarea{ min-height:64px; resize:vertical; line-height:1.6; }
+  .m-img{ width:100%; display:block; border-radius:10px; background:#111827; }
+  .m-img-empty{ padding:28px 12px; text-align:center; font-size:13px; color:#9ca3af; background:#f3f4f6; border-radius:10px; }
+  .m-img-btns{ display:flex; gap:8px; margin:10px 0; }
+  .m-img-btns button{ flex:1; border-radius:10px; padding:8px 4px; font-size:13px; font-weight:700; cursor:pointer; background:#fff; border:1.5px solid #e5e7eb; color:#111827; }
+  .m-img-btns button:disabled{ opacity:.55; cursor:default; }
+  .m-img-btns .m-del{ color:#b91c1c; border-color:#fecaca; }
+  .manual-empty{ font-size:13.5px; color:#6b7280; line-height:1.7; padding:4px 0; }
+  #manual-export-actions{ margin:10px 0 0; }
+
   .hist{ font-size:13px; }
   .hist-row{ display:flex; justify-content:space-between; align-items:center; gap:10px; padding:10px 0; border-bottom:1px solid #eef0f2; cursor:pointer; }
   .hist-main{ flex:1; min-width:0; }
@@ -175,9 +199,21 @@
       <button class="ghost" onclick="showSummary()">总结</button>
       <button class="ghost" id="translate-btn" onclick="toggleTranslate()" style="display:none">翻译成中文</button>
     </div>
+    <button class="manual-btn" id="manual-btn" type="button" onclick="generateManual()">一键生成图文操作手册</button>
+    <div class="manual-note">把字幕里真正的<MASKED_USER_ID_001>提炼成带截图的图文手册，可导出 PDF / Word。视频只在转写完成后 1 小时内还在服务器上，过期要重新转写。</div>
     <div class="lines" id="lines"></div>
     <div class="proofread-note" id="proofread-note"></div>
     <div class="summary-box" id="summary-box"><b>三句总结</b><span id="summary-text"></span></div>
+  </div>
+
+  <div class="a-card manual-sec" id="manual-section">
+    <div class="result-head"><label>图文操作手册</label></div>
+    <div class="manual-status" id="manual-status"></div>
+    <div id="manual-list"></div>
+    <div class="actions" id="manual-export-actions" style="display:none">
+      <button class="ghost" id="export-pdf-btn" type="button" onclick="exportManual('pdf')">导出 PDF</button>
+      <button class="ghost" id="export-docx-btn" type="button" onclick="exportManual('docx')">导出 Word (.docx)</button>
+    </div>
   </div>
 
 </div>
@@ -203,12 +239,21 @@ var showingTranslated = false;
 var translating = false;
 var currentIsEnglish = false;
 
+/* ---------- 图文操作手册状态 ---------- */
+var currentTranscribeJobId = null;   /* 当前这次转写任务的 job_id，生成手册要用它 */
+var manualJobId = null;              /* 手册任务的 id（POST /manual/generate 返回） */
+var manualSteps = [];                /* [{step,title,timestamp,desc,highlight,image}]，只在内存里 */
+var manualGenerating = false;
+var manualExporting = false;
+var manualBusy = {};                 /* 正在重截的步骤下标，避免重复点 */
+
 /* ---------- 本地保存：时间点开关、上次转好的结果、进行中的任务（刷新不丢） ---------- */
 var LS_TS = 'vts.showTimestamps';
 var LS_PUNCT = 'vts.punctuate';
 var LS_RESULT = 'vts.lastResult';
 var LS_JOB = 'vts.pendingJob';
 var LS_HISTORY = 'vts.history';
+var LS_MANUAL_JOB = 'vts.manualJobId';   /* 只存手册任务号，截图 base64 不存本地 */
 var HISTORY_MAX = 20;
 var showTimestamps = true;
 function storeGet(k){ try { return window.localStorage.getItem(k); } catch(e) { return null; } }
@@ -627,6 +672,7 @@ function saveResult(data, url){
     translatedSegments: data.translatedSegments || null,
     translatedTranscript: data.translatedTranscript || '',
     proofread: data.proofread, timings: data.timings, mode: currentMode, url: url,
+    jobId: data.jobId || data.job_id || currentTranscribeJobId || null,
     savedAt: Date.now()
   };
   try { storeSet(LS_RESULT, JSON.stringify(rec)); } catch(e) {}
@@ -707,6 +753,8 @@ function openHistory(idx){
   var rec = loadHistory()[idx];
   if(!rec) return;
   hideError();
+  clearManualState();   /* 换了一条结果，上一次的手册不跟着过来 */
+  currentTranscribeJobId = rec.jobId || rec.job_id || null;
   if(rec.mode) setMode(rec.mode);
   document.getElementById('link-input').value = rec.url || '';
   syncClearBtn();
@@ -1086,6 +1134,7 @@ async function runTranscribe(){
   }
   running = true;
   hideError();
+  clearManualState();   /* 开始新转写：清掉上一次的手册卡片和按钮状态 */
   document.getElementById('result').classList.remove('show');
   document.getElementById('video-card').classList.remove('show');
   var cta = document.getElementById('cta');
@@ -1098,6 +1147,7 @@ async function runTranscribe(){
   var deadline = Date.now() + TIMEOUT_MS;
   try {
     var jobId = await submitJob(url, deadline);
+    currentTranscribeJobId = jobId;
     document.getElementById('wake-note').classList.remove('show');
     /* 新任务开始：旧的保存结果替换掉，并记下任务号，中途刷新也能接着查 */
     storeRemove(LS_RESULT);
@@ -1169,6 +1219,7 @@ async function runUploadFile(file){
   }
   running = true;
   hideError();
+  clearManualState();   /* 开始新转写：清掉上一次的手册卡片和按钮状态 */
   document.getElementById('result').classList.remove('show');
   document.getElementById('video-card').classList.remove('show');
   var cta = document.getElementById('cta');
@@ -1188,6 +1239,7 @@ async function runUploadFile(file){
       throw { plain: '文件没传上去，可能是网络太慢，或者服务器还没醒。等一会儿再传一次。', raw: '上传请求 5 分钟内没拿到服务器的回应' };
     }
     var jobId = jobIdFrom(out);
+    currentTranscribeJobId = jobId;
     /* 拿到任务号后先确认服务器醒着：没醒走现有的唤醒过程，最多等 3 分钟 */
     if(!(Date.now() - serverAwakeAt < AWAKE_FRESH_MS || await checkHealth())){
       var awake = await wakeAndWait(deadline);
@@ -1260,6 +1312,7 @@ function renderResult(data, url, opts){
   /* 兜底：从历史/上次结果恢复的旧数据也先清理一遍再显示，保证复制和下载同样干净 */
   cleanResultData(data);
   lastResult = data;
+  if(data.jobId || data.job_id) currentTranscribeJobId = data.jobId || data.job_id;
   /* 每份新结果都从原文开始显示；之前存过译文的，点按钮可直接切过去不用再请求 */
   showingTranslated = false;
   translating = false;
@@ -1388,10 +1441,401 @@ function showSummary(){
   document.getElementById('summary-box').classList.add('show');
 }
 
+/* ---------- 图文操作手册 ----------
+   生成：POST /manual/generate {job_id} → 202 {manual_job_id}，之后每 2 秒轮询
+   GET /jobs/{manual_job_id}，done 取 steps，error 显示后端原话；
+   视频只在转写完成后 1 小时内还在服务器上，过期后端回 410，原样提示、不转圈。
+   微调：POST /manual/recapture {manual_job_id, step, timestamp} 换一张截图。
+   导出：POST /manual/export {manual_job_id, steps, format} 拿文件流下载。 */
+function postJson(url, payload, ms){
+  return fetchT(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }, ms).then(function(res){
+    return res.text().then(function(text){
+      var data = null;
+      try { data = JSON.parse(text); } catch(e) {}
+      return { res: res, data: data, text: text };
+    });
+  });
+}
+function getJobOnce(id){
+  return fetchT(API_BASE + '/jobs/' + encodeURIComponent(id), { method: 'GET' }, 15000).then(function(res){
+    return res.text().then(function(text){
+      var data = null;
+      try { data = JSON.parse(text); } catch(e) {}
+      return { res: res, data: data, text: text };
+    });
+  });
+}
+function manualErrorFrom(out, fallback){
+  if(out && out.data && out.data.error) return String(out.data.error);
+  if(out && out.data && out.data.message) return String(out.data.message);
+  if(out && out.text){
+    var t = String(out.text).trim();
+    if(t && t.length < 200 && t.indexOf('<') !== 0) return t;
+  }
+  return fallback;
+}
+function stepsFromJobData(d){
+  if(!d) return null;
+  if(Array.isArray(d.steps)) return d.steps;
+  if(d.result && Array.isArray(d.result.steps)) return d.result.steps;
+  if(d.result && Array.isArray(d.result)) return d.result;
+  return null;
+}
+async function pollManualJob(id, maxMs){
+  var deadline = Date.now() + (maxMs || 5 * 60 * 1000);
+  var first = true;
+  while(true){
+    if(!first) await sleepMs(POLL_MS);
+    first = false;
+    if(Date.now() > deadline){
+      throw { manualMsg: '等了很久还没生成好，稍后再点一次生成试试' };
+    }
+    var out = null;
+    try { out = await getJobOnce(id); } catch(e) { out = null; }
+    if(!out) continue;   /* 这一轮没查到（服务器打盹/网络抖动），下一轮接着查 */
+    if(out.res.status === 410){
+      throw { manualMsg: manualErrorFrom(out, '视频已过期清理，请重新转写') };
+    }
+    if(out.res.status === 404){
+      throw { manualMsg: manualErrorFrom(out, '手册任务已过期，请重新生成') };
+    }
+    if(!out.data) continue;
+    serverAwakeAt = Date.now();
+    var d = out.data;
+    var status = String(d.status || '').toLowerCase();
+    if(status === 'done' || status === 'success' || status === 'completed'){
+      return stepsFromJobData(d) || [];
+    }
+    if(status === 'error' || status === 'failed' || d.ok === false){
+      throw { manualMsg: manualErrorFrom(out, '生成失败，稍后再试一次') };
+    }
+    /* 还在生成，继续等 */
+  }
+}
+function normalizeManualSteps(steps){
+  if(!Array.isArray(steps)) return [];
+  return steps.map(function(s, i){
+    s = s || {};
+    return {
+      step: (typeof s.step === 'number') ? s.step : (i + 1),
+      title: s.title || '',
+      timestamp: (typeof s.timestamp === 'number') ? s.timestamp : (Number(s.timestamp) || 0),
+      desc: s.desc || '',
+      highlight: (s.highlight === null || s.highlight === undefined) ? '' : String(s.highlight),
+      image: s.image || ''
+    };
+  });
+}
+function showManualStatus(msg, isErr){
+  var sec = document.getElementById('manual-section');
+  var st = document.getElementById('manual-status');
+  if(sec) sec.classList.add('show');
+  if(st){ st.textContent = msg; st.className = 'manual-status show' + (isErr ? ' err' : ''); }
+}
+function hideManualStatus(){
+  var st = document.getElementById('manual-status');
+  if(st){ st.className = 'manual-status'; st.textContent = ''; }
+}
+function clearManualState(){
+  manualJobId = null;
+  manualSteps = [];
+  manualGenerating = false;
+  manualExporting = false;
+  manualBusy = {};
+  storeRemove(LS_MANUAL_JOB);
+  var sec = document.getElementById('manual-section');
+  if(sec) sec.classList.remove('show');
+  var list = document.getElementById('manual-list');
+  if(list) list.innerHTML = '';
+  hideManualStatus();
+  var ex = document.getElementById('manual-export-actions');
+  if(ex) ex.style.display = 'none';
+  var btn = document.getElementById('manual-btn');
+  if(btn){ btn.disabled = false; btn.textContent = '一键生成图文操作手册'; }
+}
+async function generateManual(){
+  if(manualGenerating) return;
+  if(!currentTranscribeJobId){
+    toast('找不到这次转写的任务号，重新转一次再生成手册', 3500);
+    return;
+  }
+  manualGenerating = true;
+  var btn = document.getElementById('manual-btn');
+  if(btn){ btn.disabled = true; btn.textContent = '正在提炼步骤并截取关键画面，可能要等一分钟以上，别关页面'; }
+  manualSteps = [];
+  var list = document.getElementById('manual-list');
+  if(list) list.innerHTML = '';
+  var ex = document.getElementById('manual-export-actions');
+  if(ex) ex.style.display = 'none';
+  showManualStatus('正在提炼步骤并截取关键画面，可能要等一分钟以上，别关页面', false);
+  try {
+    var out = await postJson(API_BASE + '/manual/generate', { job_id: currentTranscribeJobId }, 30000);
+    if(out.res.status === 410){
+      throw { manualMsg: manualErrorFrom(out, '视频已过期清理，请重新转写') };
+    }
+    if(!out.res.ok){
+      throw { manualMsg: manualErrorFrom(out, '生成失败，稍后再试一次') };
+    }
+    var mid = out.data && (out.data.manual_job_id || out.data.manualJobId || out.data.job_id || out.data.id);
+    if(!mid) throw { manualMsg: '服务器没给手册任务编号，稍后再试一次' };
+    manualJobId = String(mid);
+    storeSet(LS_MANUAL_JOB, manualJobId);   /* 只存任务号，图片不存 */
+    var steps = await pollManualJob(manualJobId, 5 * 60 * 1000);
+    manualSteps = normalizeManualSteps(steps);
+    hideManualStatus();
+    renderManualSteps();
+    if(manualSteps.length) toast('手册生成好了，检查一下再导出');
+  } catch(e) {
+    var msg = (e && e.manualMsg) ? e.manualMsg : '生成失败，稍后再试一次';
+    manualJobId = null;
+    storeRemove(LS_MANUAL_JOB);
+    showManualStatus(msg, true);
+    toast(msg, 4000);
+  } finally {
+    manualGenerating = false;
+    if(btn){
+      btn.disabled = false;
+      btn.textContent = manualSteps.length ? '重新生成图文操作手册' : '一键生成图文操作手册';
+    }
+  }
+}
+function buildManualCard(st, idx){
+  var card = document.createElement('div'); card.className = 'm-step';
+
+  var head = document.createElement('div'); head.className = 'm-step-head';
+  var num = document.createElement('span'); num.className = 'm-num'; num.textContent = String(idx + 1);
+  var time = document.createElement('span'); time.className = 'm-time';
+  time.textContent = '视频 ' + fmtTime(st.timestamp) + ' 处';
+  head.appendChild(num); head.appendChild(time);
+  card.appendChild(head);
+
+  var titleField = document.createElement('div'); titleField.className = 'm-field';
+  var titleLabel = document.createElement('label'); titleLabel.textContent = '步骤标题';
+  var titleInput = document.createElement('input'); titleInput.type = 'text'; titleInput.className = 'm-title';
+  titleInput.value = st.title || '';
+  titleInput.setAttribute('aria-label', '步骤标题');
+  titleInput.addEventListener('input', function(){ st.title = titleInput.value; });
+  titleField.appendChild(titleLabel); titleField.appendChild(titleInput);
+  card.appendChild(titleField);
+
+  if(st.image){
+    var img = document.createElement('img'); img.className = 'm-img';
+    img.src = st.image; img.alt = '第 ' + (idx + 1) + ' 步的视频截图';
+    card.appendChild(img);
+  } else {
+    var noimg = document.createElement('div'); noimg.className = 'm-img-empty';
+    noimg.textContent = '这一步没有截图';
+    card.appendChild(noimg);
+  }
+
+  var btns = document.createElement('div'); btns.className = 'm-img-btns';
+  var busy = !!manualBusy[idx];
+  var minus = document.createElement('button'); minus.type = 'button'; minus.textContent = '-2秒';
+  minus.disabled = busy;
+  minus.addEventListener('click', function(){ recaptureStep(idx, -2); });
+  var plus = document.createElement('button'); plus.type = 'button'; plus.textContent = '+2秒';
+  plus.disabled = busy;
+  plus.addEventListener('click', function(){ recaptureStep(idx, 2); });
+  var del = document.createElement('button'); del.type = 'button'; del.className = 'm-del'; del.textContent = '删除此步';
+  del.disabled = busy;
+  del.addEventListener('click', function(){ deleteManualStep(idx); });
+  btns.appendChild(minus); btns.appendChild(plus); btns.appendChild(del);
+  card.appendChild(btns);
+
+  var descField = document.createElement('div'); descField.className = 'm-field';
+  var descLabel = document.createElement('label'); descLabel.textContent = '操作说明';
+  var descArea = document.createElement('textarea'); descArea.className = 'm-desc';
+  descArea.value = st.desc || '';
+  descArea.setAttribute('aria-label', '操作说明');
+  descArea.addEventListener('input', function(){ st.desc = descArea.value; });
+  descField.appendChild(descLabel); descField.appendChild(descArea);
+  card.appendChild(descField);
+
+  var hlField = document.createElement('div'); hlField.className = 'm-field';
+  var hlLabel = document.createElement('label'); hlLabel.textContent = '参数 / 代码';
+  var hlInput = document.createElement('input'); hlInput.type = 'text'; hlInput.className = 'm-highlight';
+  hlInput.value = st.highlight || '';
+  hlInput.placeholder = '涉及的参数、快捷键或代码，没有就留空';
+  hlInput.setAttribute('aria-label', '参数或代码');
+  hlInput.addEventListener('input', function(){ st.highlight = hlInput.value; });
+  hlField.appendChild(hlLabel); hlField.appendChild(hlInput);
+  card.appendChild(hlField);
+
+  return card;
+}
+function renderManualSteps(){
+  var sec = document.getElementById('manual-section');
+  var list = document.getElementById('manual-list');
+  var ex = document.getElementById('manual-export-actions');
+  if(!sec || !list) return;
+  sec.classList.add('show');
+  list.innerHTML = '';
+  if(!manualSteps.length){
+    var empty = document.createElement('div'); empty.className = 'manual-empty';
+    empty.textContent = '这段视频里没提炼出操作步骤';
+    list.appendChild(empty);
+    if(ex) ex.style.display = 'none';
+    return;
+  }
+  manualSteps.forEach(function(st, idx){ list.appendChild(buildManualCard(st, idx)); });
+  if(ex) ex.style.display = '';
+}
+function deleteManualStep(idx){
+  manualSteps.splice(idx, 1);
+  renderManualSteps();
+  toast('已删除这一步');
+}
+function videoDurationSeconds(){
+  if(!lastResult) return 0;
+  var d = lastResult.duration;
+  if(typeof d === 'number') return d;
+  if(typeof d === 'string'){
+    if(d.indexOf(':') >= 0){
+      var s = 0;
+      d.split(':').forEach(function(p){ s = s * 60 + (Number(p) || 0); });
+      return s;
+    }
+    var n = Number(d);
+    return isNaN(n) ? 0 : n;
+  }
+  return 0;
+}
+async function recaptureStep(idx, delta){
+  var st = manualSteps[idx];
+  if(!st) return;
+  if(!manualJobId){ toast('手册任务已过期，请重新生成', 3500); return; }
+  if(manualBusy[idx]) return;
+  var cur = Number(st.timestamp) || 0;
+  var dur = videoDurationSeconds();
+  var nt = cur + delta;
+  if(nt < 0) nt = 0;
+  if(dur > 0 && nt > dur) nt = dur;
+  if(nt === cur){
+    toast(delta < 0 ? '已经是视频开头了' : '已经到视频结尾了');
+    return;
+  }
+  manualBusy[idx] = true;
+  renderManualSteps();
+  try {
+    var out = await postJson(API_BASE + '/manual/recapture', { manual_job_id: manualJobId, step: st.step, timestamp: nt }, 60000);
+    if(out.res.status === 410){
+      throw { manualMsg: manualErrorFrom(out, '视频已过期清理，请重新转写') };
+    }
+    if(!out.res.ok || !out.data || out.data.ok === false){
+      throw { manualMsg: manualErrorFrom(out, '重截失败，稍后再试') };
+    }
+    st.timestamp = (typeof out.data.timestamp === 'number') ? out.data.timestamp : nt;
+    if(out.data.image) st.image = out.data.image;
+    toast('已换成 ' + fmtTime(st.timestamp) + ' 处的画面');
+  } catch(e) {
+    var msg = (e && e.manualMsg) ? e.manualMsg : '重截失败，稍后再试';
+    showManualStatus(msg, true);
+    toast(msg, 3500);
+  } finally {
+    manualBusy[idx] = false;
+    renderManualSteps();
+  }
+}
+function syncManualFromDom(){
+  var cards = document.querySelectorAll('#manual-list .m-step');
+  cards.forEach(function(card, i){
+    var st = manualSteps[i];
+    if(!st) return;
+    var t = card.querySelector('.m-title'); if(t) st.title = t.value;
+    var d = card.querySelector('.m-desc'); if(d) st.desc = d.value;
+    var h = card.querySelector('.m-highlight'); if(h) st.highlight = h.value;
+  });
+}
+function filenameFromDisposition(cd){
+  if(!cd) return '';
+  var m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+  if(m){ try { return decodeURIComponent(m[1].replace(/"/g, '')); } catch(e) {} }
+  m = cd.match(/filename="?([^";]+)"?/i);
+  return m ? m[1] : '';
+}
+function setExportBtns(busy){
+  var pdf = document.getElementById('export-pdf-btn');
+  var docx = document.getElementById('export-docx-btn');
+  if(pdf){ pdf.disabled = busy; pdf.textContent = busy ? '导出中…' : '导出 PDF'; }
+  if(docx){ docx.disabled = busy; docx.textContent = busy ? '导出中…' : '导出 Word (.docx)'; }
+}
+async function exportManual(format){
+  if(manualExporting) return;
+  if(!manualJobId){ toast('请先生成图文操作手册'); return; }
+  if(!manualSteps.length){ toast('没有步骤可以导出'); return; }
+  syncManualFromDom();
+  var payload = {
+    manual_job_id: manualJobId,
+    steps: manualSteps.map(function(s, i){
+      return { step: i + 1, title: s.title || '', desc: s.desc || '', highlight: s.highlight || '' };
+    }),
+    format: format
+  };
+  manualExporting = true;
+  setExportBtns(true);
+  try {
+    var res = await fetchT(API_BASE + '/manual/export', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }, 120000);
+    if(!res.ok){
+      var text = '';
+      try { text = await res.text(); } catch(e) {}
+      var data = null;
+      try { data = JSON.parse(text); } catch(e) {}
+      throw { manualMsg: manualErrorFrom({ data: data, text: text }, res.status === 410 ? '视频已过期清理，请重新转写' : '导出失败，稍后再试') };
+    }
+    var blob = await res.blob();
+    var name = filenameFromDisposition(res.headers.get('content-disposition')) || ('图文操作手册.' + (format === 'pdf' ? 'pdf' : 'docx'));
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 4000);
+    toast('已开始下载 ' + name);
+  } catch(e) {
+    var msg = (e && e.manualMsg) ? e.manualMsg : '导出失败，稍后再试';
+    showManualStatus(msg, true);
+    toast(msg, 3500);
+  } finally {
+    manualExporting = false;
+    setExportBtns(false);
+  }
+}
+/* 刷新恢复：本地只存了 manual_job_id，试着轮询一次把卡片拿回来；
+   恢复不到（任务过期）就清掉存的 id 并提示重新生成 */
+async function restoreManualIfStored(){
+  var mid = storeGet(LS_MANUAL_JOB);
+  if(!mid || !lastResult) return;
+  manualJobId = mid;
+  showManualStatus('正在恢复上次生成的手册…', false);
+  try {
+    var steps = await pollManualJob(mid, 2 * 60 * 1000);
+    manualSteps = normalizeManualSteps(steps);
+    hideManualStatus();
+    renderManualSteps();
+  } catch(e) {
+    storeRemove(LS_MANUAL_JOB);
+    manualJobId = null;
+    manualSteps = [];
+    var list = document.getElementById('manual-list');
+    if(list) list.innerHTML = '';
+    var ex = document.getElementById('manual-export-actions');
+    if(ex) ex.style.display = 'none';
+    showManualStatus('上次的手册已过期，请重新生成', true);
+  }
+}
+
 /* ---------- 刷新恢复：接着跑没跑完的任务，或直接显示上次的结果 ---------- */
 async function resumeJob(job){
   if(running) return;
   running = true;
+  currentTranscribeJobId = job.jobId || null;   /* 刷新恢复的任务，手册按钮也用这个 id */
   hideError();
   document.getElementById('result').classList.remove('show');
   if(job.mode) setMode(job.mode);
@@ -1451,6 +1895,7 @@ function restoreOnLoad(){
     if(saved.url){ document.getElementById('link-input').value = saved.url; syncClearBtn(); }
     if(saved.mode) setMode(saved.mode);
     renderResult(saved, saved.url || '', { restored: true });
+    restoreManualIfStored();   /* 本地存着手册任务号就试着把卡片恢复回来 */
   }
 }
 restoreOnLoad();

@@ -3,3 +3,6 @@ uvicorn[standard]
 httpx
 python-multipart  # file uploads (UploadFile / Form) for /transcribe-file
 opencc-python-reimplemented  # Traditional -> Simplified conversion (pure Python)
+reportlab  # PDF export for /manual/export (pure Python, no system libs)
+python-docx  # Word export for /manual/export (pure Python)
+Pillow  # image sizing for PDF/DOCX export (python-docx needs it too)
