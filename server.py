@@ -2063,14 +2063,20 @@ MANUAL_STEPS_SYSTEM = (
     "你是一位教程拆解助手。用户给你一段视频教程的字幕，每行前面是该段的开始时间（秒）。"
     "请只提炼真正的操作步骤，过滤开场白、寒暄、广告、重复和感想。"
     "只返回一个 JSON 数组，不要任何解释、不要 markdown 代码块："
-    "[{\"step\": 1, \"title\": \"简短步骤标题\", \"timestamp\": 12.0, \"pos\": 0.5, "
-    "\"desc\": \"一两句话的操作说明\", \"highlight\": \"涉及的参数、快捷键或代码，没有就填空字符串\"}]。"
+    "[{\"step\": 1, \"title\": \"官网下载\", \"timestamp\": 12.0, \"pos\": 0.5, "
+    "\"desc\": \"打开 openai.com，点产品选 Codex，下载对应系统版本\", \"highlight\": \"openai.com\"}]。"
     "规则：最多 12 步；timestamp 必须是下面字幕里某一段的 start 值，不要编造；"
     "pos 是这个步骤在它所在那段字幕文字里的相对位置：0 表示这段开头就提到，1 表示这段结尾才提到，"
     "按步骤在文字里出现的位置估算（比如提到在段落文字一半处就填 0.5）；"
     "注意：说话人经常先说、后演示，画面上的操作往往比提到它晚几秒到二十秒，"
     "所以 pos 要按操作实际在段落里出现的位置估，不要一律填 0；"
-    "步骤按时间顺序；title 不超过 12 个字；desc 只写怎么做，不写为什么。"
+    "步骤按时间顺序；title 不超过 12 个字；desc 只写怎么做，不写为什么；"
+    "highlight 和 desc 必须写能直接照着做的具体信息：网址写域名、"
+    "按钮和菜单写界面上的原字、路径写完整步骤，不要只写“官网”“设置”“商店”这种笼统词；"
+    "比如去 OpenAI 官网下载，highlight 就写 openai.com，不要写“OpenAI官网”；"
+    "网址只写两种：字幕里明确出现过的，或者所指产品众所周知的官方域名，"
+    "不确定的不要编造，写视频里提到的最具体的叫法；"
+    "highlight 没有具体信息可写时填空字符串。"
 )
 
 
@@ -2181,6 +2187,31 @@ def _split_segments(segments: list[dict]) -> list[dict]:
     return out
 
 
+def _concrete_highlight(highlight: str) -> str:
+    """Replace a bare 'X官网' with the product's verified official domain.
+
+    The user raised this exact case (2026-12-05): a highlight that only
+    says 'OpenAI官网' does not tell the reader where to go. The domains
+    below are all verified, not guessed -- openai.com is OpenAI's
+    official site; ccswitch.io is CC Switch's only official website
+    per its README (confirmed by multiple independent guides,
+    2026-12-05). Any other wording is left exactly as the model wrote
+    it -- in particular an unknown product's '官网' is never mapped to
+    an invented domain.
+    """
+    import re
+    hl = (highlight or "").strip()
+    if not hl:
+        return hl
+    for pattern, domain in (
+        (r"openai\s*官网", "openai.com"),
+        (r"cc\s*switch\s*官网", "ccswitch.io"),
+    ):
+        if domain not in hl.lower():
+            hl = re.sub(pattern, domain, hl, flags=re.IGNORECASE)
+    return hl
+
+
 def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[dict] | None:
     """Parse the model's JSON array into validated steps, or None if unusable.
 
@@ -2240,7 +2271,7 @@ def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[di
             "title": title[:24],
             "timestamp": round(ts, 1),
             "desc": desc,
-            "highlight": str(item.get("highlight") or ""),
+            "highlight": _concrete_highlight(str(item.get("highlight") or "")),
         })
     steps.sort(key=lambda s: s["timestamp"])
     # Two steps must not share one frame: spread steps closer than 3s.
