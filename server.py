@@ -1209,6 +1209,18 @@ FIXED_PHRASES = {
     # Orchestrator mode: the executor model is Hydrogen, heard as
     # "Zen" in "开着Zen当手脚" (Neon plans, Hydrogen executes).
     "开着Zen当手脚": "开着Hydrogen当手脚",
+    # Live re-run 2026-12-07 heard the executor as "Neon" itself
+    # ("开着 Neon 当手脚"); Neon is the brain, Hydrogen the hands.
+    "开着 Neon 当手脚": "开着 Hydrogen 当手脚",
+    "开着Neon当手脚": "开着Hydrogen当手脚",
+    # "Neon" also heard as "Nian" in the orchestrator description.
+    "拿 Nian 当脑子": "拿 Neon 当脑子",
+    "交给 Nian": "交给 Neon",
+    "用 Nian 加": "用 Neon 加",
+    "Gemini Nian": "Gemini 4 Neon",
+    # "Claude 的 Opus" heard as "Cloud 的 Opus" (live re-run).
+    "Cloud 的 Opus": "Claude 的 Opus",
+    "Cloud的Opus": "Claude的Opus",
     # "反代" (reverse-proxying quota to another shell) heard as
     # "反带"; only in the quota construction.
     "额度反带到": "额度反代到",
@@ -1268,7 +1280,9 @@ FIXED_PATTERNS = [
     (re.compile(r"(?<![A-Za-z])OPS\s*(\d)"), r"Opus \1"),
     # The orchestration mode is "Orchestrator", heard as
     # "Architecture" in "编排模式，英文叫Architecture".
-    (re.compile(r"(编排模式[，,]英文叫)Architecture"), r"\1Orchestrator"),
+    (re.compile(r"(编排模式[，,]英文叫)(\s*)Architecture"), r"\1\2Orchestrator"),
+    # Live re-run wrote "不降质，正常用" with a comma.
+    (re.compile(r"不降质([，,]?正常用)"), r"不降智\1"),
 ]
 
 
@@ -2313,6 +2327,9 @@ def _concrete_domains(text: str) -> str:
         (r"服务条款页面", "policies.google.com/terms（服务条款页面）",
          "policies.google.com/terms"),
         (r"github\s*官网", "github.com", "github.com"),
+        # OCR/model garble of the SMS plugin name seen live 2026-12-07.
+        (r"google-ar-sms-helper", "google-qr-sms-helper",
+         "google-qr-sms-helper"),
     ):
         if domain not in out.lower():
             out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
