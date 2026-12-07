@@ -2,9 +2,11 @@ FROM python:3.12-slim
 
 # ffmpeg is needed for audio extraction (ffprobe + ffmpeg);
 # curl is needed to fetch the CJK font at build time (it is NOT
-# preinstalled in the slim image -- a missing curl fails the build)
+# preinstalled in the slim image -- a missing curl fails the build);
+# tesseract-ocr reads on-screen English names/URLs for the manual
+# (plugin names the narration never says out loud)
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl \
+    && apt-get install -y --no-install-recommends ffmpeg curl tesseract-ocr \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

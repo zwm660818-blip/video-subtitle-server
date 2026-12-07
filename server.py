@@ -146,6 +146,8 @@ PROOFREAD_SYSTEM = (
     "想/将、跟/陪/和 这几组近音字最容易听混，通读时要留意，按上下文选最通顺的一个；"
     "如果某行里的型号、编号与上面列出的反复出现的型号只差一两个字母，优先按反复出现的那个修正"
     "（例如视频里 CT5 出现多次，某行出现 CP5 很可能是把 T 听成了 P）；"
+    "视频标题里的英文产品名、模型名是正确拼写，正文里读起来别扭的中文同音字或缩写"
+    "如果和标题里的英文名发音接近，要还原成那个英文名，不要保留中文音译；"
     "注意中英夹杂：说话人有时会说英文单词，转写可能把英文听成了中文同音字"
     "（例如“畅选”其实是 chance、“来味”其实是 level）；"
     "如果某行中文读起来别扭、又和某个英文单词发音接近、且按英文理解更符合上下文，就改成那个英文单词；"
@@ -890,30 +892,38 @@ def transcribe_file(audio_path: Path, model: str, api_key: str, language: str = 
         raise PipelineError("transcribe", "转写服务返回了无法识别的内容")
 
 
-def _extract_anchors(segments: list[dict]) -> str:
-    """Find model/version codes that recur across the whole transcript.
+def _extract_anchors(segments: list[dict], title: str = "") -> str:
+    """Find proper names / model codes worth anchoring the proofreader to.
 
     Whisper often mishears one letter of a code once (CT5 -> CP5) while
     getting it right everywhere else. A proofreader that only sees 100
     segments at a time cannot spot that inconsistency, so the frequent
     forms are collected up front and handed to every batch as anchors.
-    Only letter+digit tokens count (CT5, 4S, GPT-6); plain words and bare
-    numbers are too common to be useful anchors. Tokens seen at least
-    twice, most frequent first, capped so the prompt stays small.
+    Letter+digit tokens count (CT5, 4S, GPT-6), and so do capitalised
+    English words that recur (Neon, Hydrogen, Orchestrator -- model and
+    product names in AI videos; reported 2026-12-07, when "Neon" came
+    out as the Chinese homophone 奶 and nothing anchored it back).
+    English tokens from the video title always count: the title spelling
+    is authoritative even when the name appears only once in the body.
+    Most frequent first, capped so the prompt stays small.
     Returns "" when there is nothing worth anchoring.
     """
     counts: Counter[str] = Counter()
-    token_re = re.compile(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
+    token_re = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*")
     for seg in segments:
         for token in token_re.findall(seg.get("text", "")):
-            has_letter = any(c.isalpha() for c in token)
             has_digit = any(c.isdigit() for c in token)
-            if has_letter and has_digit and len(token) >= 2:
+            capitalised = token[0].isupper() and len(token) >= 3
+            if (has_digit and len(token) >= 2) or capitalised:
                 counts[token] += 1
+    title_tokens = []
+    for token in token_re.findall(title or ""):
+        if len(token) >= 3 and token not in title_tokens:
+            title_tokens.append(token)
     frequent = [(tok, n) for tok, n in counts.most_common(12) if n >= 2]
-    if not frequent:
-        return ""
-    return "、".join(f"{tok}（{n}次）" for tok, n in frequent)
+    parts = [f"{tok}（标题）" for tok in title_tokens[:8]]
+    parts += [f"{tok}（{n}次）" for tok, n in frequent if tok not in title_tokens]
+    return "、".join(parts[:16])
 
 
 def _proofread_batch(
@@ -947,7 +957,7 @@ def _proofread_batch(
     numbered = "\n".join(f"{i + 1}. {s.get('text', '')}" for i, s in enumerate(batch))
     user_msg = f"视频标题：{title}\n"
     if anchors:
-        user_msg += f"视频中反复出现的型号/编号：{anchors}\n"
+        user_msg += f"标题与正文中的专名/型号（正确拼写）：{anchors}\n"
     user_msg += f"转写分段：\n{numbered}"
     # Token cost of this call, for the pacing check: input tokens from the
     # request size, output tokens ~ input when punctuation is on (the model
@@ -1178,6 +1188,39 @@ FIXED_PHRASES = {
     "Cloud的宪法": "Claude的宪法",
     "Cloud今天能": "Claude今天能",
     "Cloud最大程度上": "Claude最大程度上",
+    # Reported 2026-12-07 on the Douyin Antigravity tutorial
+    # (科特viktor, Gemini 4 Neon): a pile of AI product-name mishearings,
+    # each verified against the video's burned-in subtitles / on-screen
+    # UI. Only unambiguous forms are listed.
+    # "媲美" (pi mei, comparable to) heard as "屏蔽" (ping bi, block):
+    # "已经可以屏蔽甚至超越" is nonsensical; only the full construction
+    # is rewritten, bare "屏蔽" (block ads etc.) is a real word.
+    "可以屏蔽甚至超越": "可以媲美甚至超越",
+    # "不降智" (no dumbing-down of the model) heard as "不降质".
+    # "降质" is a real word elsewhere (image quality), so only the
+    # "不降质正常用" construction from the video is rewritten.
+    "不降质正常用": "不降智正常用",
+    # "不用担心被封号" came out as "不用担心对方号" (gibberish).
+    "不用担心对方号": "不用担心被封号",
+    # Product name spelling: Google's product is "Antigravity" (one
+    # word, no hyphen). Whisper writes Anti-Gravity / AntiGravity.
+    "Anti-Gravity": "Antigravity",
+    "AntiGravity": "Antigravity",
+    # Orchestrator mode: the executor model is Hydrogen, heard as
+    # "Zen" in "开着Zen当手脚" (Neon plans, Hydrogen executes).
+    "开着Zen当手脚": "开着Hydrogen当手脚",
+    # "反代" (reverse-proxying quota to another shell) heard as
+    # "反带"; only in the quota construction.
+    "额度反带到": "额度反代到",
+    # "Magpie" (the quota-relay tool named on screen) heard as "MacPi".
+    "MacPi": "Magpie",
+    # The slash command is /grill-me (interview-style clarification),
+    # heard as "GrowMe".
+    "GrowMe": "grill-me",
+    # The localisation project is "antigravity2-cn" (on screen in the
+    # video), heard as "Antigravity to CN". Must come after the
+    # Anti-Gravity -> Antigravity normalisation above.
+    "Antigravity to CN": "antigravity2-cn",
 }
 # Regex rules for the same kind of trap, where the wrong form varies.
 # Reported 2026-11-19 on a "advice for young people" video, all three missed
@@ -1216,6 +1259,16 @@ FIXED_PATTERNS = [
     # after the industry context words 那就是 / 一直不断的去 / 行业 /
     # 说的 -- in a business video that is always 深耕, never 生根.
     (re.compile(r"(那就是|一直不断的去|行业|说的)生根"), r"\1深耕"),
+    # Reported 2026-12-07 (Antigravity tutorial): model names heard as
+    # Chinese homophones / abbreviations, verified on screen.
+    # "Gemini4奶" = Gemini 4 Neon (奶 ~ the first syllable of Neon).
+    (re.compile(r"Gemini\s*4\s*奶"), "Gemini 4 Neon"),
+    # "OPS5.5" = Claude Opus 5.5. Scoped to OPS + version number;
+    # bare "OPS" (operations) is left alone.
+    (re.compile(r"(?<![A-Za-z])OPS\s*(\d)"), r"Opus \1"),
+    # The orchestration mode is "Orchestrator", heard as
+    # "Architecture" in "编排模式，英文叫Architecture".
+    (re.compile(r"(编排模式[，,]英文叫)Architecture"), r"\1Orchestrator"),
 ]
 
 
@@ -1262,7 +1315,7 @@ def proofread_segments(segments: list[dict], title: str, api_key: str, punctuate
     # Anchor terms are computed once over the whole transcript and given to
     # every batch, so a one-off mishearing (CP5) can be caught against the
     # form that recurs (CT5) even when the two never share a batch.
-    anchors = _extract_anchors(segments)
+    anchors = _extract_anchors(segments, title)
     for base in range(0, len(segments), PROOFREAD_BATCH):
         batch = segments[base:base + PROOFREAD_BATCH]
         batches += 1
@@ -2079,28 +2132,37 @@ async def job_status(job_id: str):
 # and the URL dies with it). Export reads the same files from disk by
 # step number -- the frontend never sends a server path.
 
-MANUAL_MAX_STEPS = 12
+MANUAL_MAX_STEPS = 18
 MANUAL_SHOT_WIDTH = 1000
 MANUAL_FONT_PATH = Path(__file__).resolve().parent / "fonts" / "NotoSansSC-VF.ttf"
 MANUAL_STEPS_SYSTEM = (
     "你是一位教程拆解助手。用户给你一段视频教程的字幕，每行前面是该段的开始时间（秒）。"
-    "请只提炼真正的操作步骤，过滤开场白、寒暄、广告、重复和感想。"
+    "请把教程拆成一份能照着做完的操作手册：每一个独立操作、每一个分支情况、"
+    "每一个前置条件和每一条警告都要有自己的步骤，不要合并不同的情况，"
+    "不要因为步数多就省略；只过滤开场白、寒暄、广告、重复和感想。"
     "只返回一个 JSON 数组，不要任何解释、不要 markdown 代码块："
     "[{\"step\": 1, \"title\": \"官网下载\", \"timestamp\": 12.0, \"pos\": 0.5, "
-    "\"desc\": \"打开 openai.com，点右上角“产品”选 Codex，再点“下载”，按你的系统（Windows 或 Mac）下对应版本；"
-    "如果官网打不开，就用电脑自带的微软商店，搜 ChatGPT 安装，效果一样。\"}]。"
-    "规则：最多 12 步；timestamp 必须是下面字幕里某一段的 start 值，不要编造；"
+    "\"desc\": \"打开 openai.com，点右上角“产品”选 Codex，再点“下载”，按你的系统（Windows 或 Mac）下对应版本。"
+    "装好后先启动一次，看到登录界面说明安装成功；如果官网打不开，就用电脑自带的微软商店，搜 ChatGPT 安装，效果一样。\"}]。"
+    "规则：最多 18 步，宁可多拆也不要漏；timestamp 必须是下面字幕里某一段的 start 值，不要编造；"
     "pos 是这个步骤在它所在那段字幕文字里的相对位置：0 表示这段开头就提到，1 表示这段结尾才提到，"
     "按步骤在文字里出现的位置估算（比如提到在段落文字一半处就填 0.5）；"
     "注意：说话人经常先说、后演示，画面上的操作往往比提到它晚几秒到二十秒，"
     "所以 pos 要按操作实际在段落里出现的位置估，不要一律填 0；"
-    "步骤按时间顺序；title 不超过 12 个字；desc 只写怎么做，不写为什么；"
-    "desc 每步写 2 到 3 句话，把怎么做写全：网址写域名、按钮和菜单写界面上的原字、"
-    "路径写完整步骤，不要只写一句话、不要只写“官网”“设置”“商店”这种笼统词；"
-    "遇到知名产品（Claude、Gemini、ChatGPT、Meta、DeepSeek 等）的官网，自己想想它的官方域名写出来，"
-    "比如 Claude 写 claude.com、Gemini 写 gemini.google.com；"
-    "只有确定是官方域名才写，不确定的就写产品名，千万不要编造网址；"
+    "步骤按时间顺序；title 不超过 12 个字；"
+    "desc 每步写 3 到 4 句话、90 到 180 个字，把四件事写全：从哪里进（网址域名或完整菜单路径）、"
+    "具体点什么/输什么（按钮、菜单、命令写界面上的原字，输入内容写原句）、"
+    "什么情况下走这一步（分支条件）、做完怎么确认或有什么警告（不可撤销、封号、额度等）。"
+    "不要只写一两句摘要，不要只写“官网”“会员页面”“账号页面”“设置”“商店”这种笼统词；"
+    "凡是涉及网站、下载、账号、会员、插件的步骤，desc 第一句必须写出能直接打开的域名或完整网址，"
+    "比如 Antigravity 写 antigravity.google、Gemini 写 gemini.google.com、Claude 写 claude.com、"
+    "Google One 写 one.google.com、Google 账号写 myaccount.google.com、GitHub 写 github.com；"
+    "遇到其他知名产品的官网，自己想想它的官方域名写出来；"
+    "只有确定是官方域名才写，不确定的就写产品名加完整菜单路径，千万不要编造网址；"
     "网址只写两种：字幕里明确出现过的，或者所指产品众所周知的官方域名。"
+    "如果给了画面文字（OCR），用它补字幕没说出口的产品名、插件名、命令和网址，"
+    "比如字幕只说“这个开源插件”而画面上写了插件名，就把插件名写进 desc；"
+    "OCR 可能有错字，只采用读得通的英文名和网址，乱码忽略。"
 )
 
 
@@ -2212,31 +2274,48 @@ def _split_segments(segments: list[dict]) -> list[dict]:
 
 
 def _concrete_domains(text: str) -> str:
-    """Replace a bare 'X官网' in step text with the product's verified
+    """Replace a bare 'X官网' / 'X页面' in step text with the verified
     official domain (2026-12-05: the user raised the OpenAI case -- a
     step that only says 'OpenAI官网' does not tell the reader where to
-    go). The domains below are all verified, not guessed -- openai.com
-    is OpenAI's official site; ccswitch.io is CC Switch's only official
-    website per its README (confirmed by multiple independent guides);
-    meta.com is Meta Platforms' official site. The 'meta' pattern only
-    matches a bare 'Meta官网', never 'Meta AI官网' (that is meta.ai).
+    go; 2026-12-07: an Antigravity manual had no URLs at all, only
+    'Anti-Gravity 官网' and '谷歌会员页面'). The domains below are all
+    verified, not guessed -- openai.com is OpenAI's official site;
+    ccswitch.io is CC Switch's only official website per its README;
+    meta.com is Meta Platforms' official site (the pattern only matches
+    a bare 'Meta官网', never 'Meta AI官网', which is meta.ai);
+    antigravity.google is Google Antigravity's official site/download;
+    gemini.google.com is the Gemini web app; one.google.com is Google
+    One membership; myaccount.google.com is the Google Account page;
+    policies.google.com/terms and .../country-association-form are
+    Google's terms page and region-change form; github.com is GitHub.
     Any other wording is left exactly as the model wrote it -- in
     particular an unknown product's '官网' is never mapped to an
     invented domain. The prompt also asks the model to reason out
-    official domains itself (Claude, Gemini, Meta...); this is only a
-    backstop for the verified cases.
+    official domains itself; this is only a backstop for verified cases.
     """
     import re
     out = (text or "").strip()
     if not out:
         return out
-    for pattern, domain in (
-        (r"openai\s*官网", "openai.com"),
-        (r"cc\s*switch\s*官网", "ccswitch.io"),
-        (r"meta\s*官网", "meta.com"),
+    # (pattern, replacement, domain that must not already be present)
+    for pattern, replacement, domain in (
+        (r"openai\s*官网", "openai.com", "openai.com"),
+        (r"cc\s*switch\s*官网", "ccswitch.io", "ccswitch.io"),
+        (r"(?<!ai\s)meta\s*官网", "meta.com", "meta.com"),
+        (r"(?:anti-?gravity|反重力)\s*官网", "antigravity.google", "antigravity.google"),
+        (r"gemini\s*官网", "gemini.google.com", "gemini.google.com"),
+        (r"(?:谷歌|google\s*one)\s*会员页面", "one.google.com", "one.google.com"),
+        (r"google\s*one\s*页面", "one.google.com", "one.google.com"),
+        (r"(?:谷歌|google)\s*账号页面", "myaccount.google.com", "myaccount.google.com"),
+        (r"更改关联地区[”\"']?的?申请表",
+         "policies.google.com/country-association-form（更改关联地区申请表）",
+         "country-association-form"),
+        (r"服务条款页面", "policies.google.com/terms（服务条款页面）",
+         "policies.google.com/terms"),
+        (r"github\s*官网", "github.com", "github.com"),
     ):
         if domain not in out.lower():
-            out = re.sub(pattern, domain, out, flags=re.IGNORECASE)
+            out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
     return out
 
 
@@ -2312,7 +2391,30 @@ def _parse_steps(content: str, duration: float, segments: list[dict]) -> list[di
     return steps
 
 
-def _extract_steps(segments: list[dict], title: str, duration: float, api_key: str) -> list[dict] | None:
+def _manual_quality_issues(steps: list[dict], duration: float) -> list[str]:
+    """Spot the failure modes the user reported on 2026-12-07: a manual
+    that abbreviates every step into one or two summary sentences, omits
+    branches, and never writes a URL. Returns human-readable issues for
+    a one-shot rewrite request; [] means the manual is acceptable.
+    """
+    issues = []
+    if duration >= 240 and 0 < len(steps) < 10:
+        issues.append(f"只有 {len(steps)} 步，长教程的分支和警告被省略了")
+    brief = [s["step"] for s in steps if len(s.get("desc", "")) < 75]
+    if brief:
+        issues.append(f"第 {brief} 步说明太简略（不足 75 字）")
+    vague = [
+        s["step"] for s in steps
+        if re.search(r"官网|会员页面|账号页面|下载页面", s.get("desc", ""))
+        and not re.search(r"[a-z0-9-]+\.[a-z]{2,}", s.get("desc", ""), re.I)
+    ]
+    if vague:
+        issues.append(f"第 {vague} 步只写了官网/页面、没写域名网址")
+    return issues
+
+
+def _extract_steps(segments: list[dict], title: str, duration: float, api_key: str,
+                   screen_text: str = "") -> list[dict] | None:
     """Ask the chat model to pull concrete operation steps out of the transcript.
 
     Returns the validated step list (possibly [] when the video has no real
@@ -2331,14 +2433,37 @@ def _extract_steps(segments: list[dict], title: str, duration: float, api_key: s
         # lost, but the call itself stays reliable.
         lines = lines[:15000]
     user = f"视频标题：{title}\n视频时长：{duration:.0f} 秒\n字幕：\n{lines}"
-    for _ in range(2):
-        content = _groq_chat(MANUAL_STEPS_SYSTEM, user, api_key, max_tokens=4096)
+    if screen_text:
+        user += f"\n画面文字（OCR）：\n{screen_text}"
+    best = None
+    for attempt in range(2):
+        content = _groq_chat(MANUAL_STEPS_SYSTEM, user, api_key, max_tokens=6144)
         if content is None:
             continue
         steps = _parse_steps(content, duration, fine_segments)
-        if steps is not None:
+        if steps is None:
+            continue
+        if best is None:
+            best = steps
+        issues = _manual_quality_issues(steps, duration)
+        if not issues:
             return steps
-    return None
+        if attempt == 0:
+            # One rewrite pass naming the exact defects (too brief, no
+            # URLs, branches omitted) instead of silently shipping the
+            # abbreviated manual the user complained about.
+            user += (
+                "\n\n上一版不合格：" + "；".join(issues) + "。"
+                "请重新输出完整 JSON：每个分支和警告单独成步，"
+                "每步 desc 写 3 到 4 句话、90 到 180 个字，"
+                "涉及网站/下载/账号/会员/插件的步骤第一句写域名网址。"
+            )
+            continue
+        # Second attempt still imperfect: keep whichever version has
+        # more steps (more complete), never lose a usable manual.
+        if len(steps) > len(best):
+            best = steps
+    return best
 
 
 def _capture_frame(video_path: str, ts: float, out_path: Path, width: int = MANUAL_SHOT_WIDTH) -> None:
@@ -2366,6 +2491,96 @@ def _capture_frame(video_path: str, ts: float, out_path: Path, width: int = MANU
     _run(cmd, "manual", "截取画面")
 
 
+def _ocr_screen_text(video_path: str, duration: float,
+                     segments: list[dict] | None = None) -> str:
+    """OCR sampled frames for on-screen English names/URLs.
+
+    Tutorial narration often says "这个开源插件" while the plugin name
+    only appears on screen (2026-12-07: Google QR SMS Helper), so a
+    transcript-only manual cannot name it and the user called the
+    manual incomplete. Sampling every frame is too slow on the free
+    server (tesseract ~1s/frame at 800px; 60 frames took minutes on a
+    1.5-CPU box), so sample sparsely (every ~30s) plus densely (every
+    5s) inside segments whose narration points at something unnamed
+    on screen ("这个插件", "开源项目", "列到屏幕上"...). Cap 28 frames,
+    OCR English only (names/commands/URLs are English), two frames at
+    a time with fast seek (exact frame does not matter here), keep
+    readable Latin lines, dedupe. Any failure (no tesseract in the
+    image, unreadable frame) just yields less text -- the manual still
+    generates from the transcript alone.
+    """
+    if not shutil.which("tesseract") or duration <= 0:
+        return ""
+    targeted = []
+    for seg in segments or []:
+        if re.search(r"这个插件|开源插件|开源项目|屏幕上|这个工具",
+                     seg.get("text", "")):
+            start = float(seg.get("start", 0))
+            end = float(seg.get("end", start))
+            t = start + 2.5
+            while t < end:
+                targeted.append(t)
+                t += 5.0
+    sparse = []
+    interval = max(30.0, duration / 16)
+    t = interval / 2
+    while t < duration:
+        sparse.append(t)
+        t += interval
+    times = []
+    for t in targeted + sparse:
+        if all(abs(t - kept) >= 4.0 for kept in times):
+            times.append(t)
+        if len(times) >= 28:
+            break
+    times.sort()
+
+    def ocr_one(args):
+        idx, ts, tmp = args
+        frame = Path(tmp) / f"frame-{idx}.jpg"
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-ss", f"{ts:.1f}",
+                 "-i", str(video_path), "-frames:v", "1",
+                 "-vf", "scale=800:-1", "-q:v", "4", str(frame)],
+                capture_output=True, timeout=30,
+            )
+            proc = subprocess.run(
+                ["tesseract", str(frame), "stdout", "-l", "eng"],
+                capture_output=True, text=True, timeout=30,
+                # One thread each: two multithreaded tesseracts on a
+                # 1.5-CPU free box thrash and take minutes per frame.
+                env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+            )
+            return ts, proc.stdout or ""
+        except Exception:
+            return ts, ""
+
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory(prefix="vts-ocr-") as tmp:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(ocr_one,
+                                        [(i, ts, tmp) for i, ts in enumerate(times)]))
+    except Exception:
+        return ""
+    seen: set[str] = set()
+    blocks = []
+    for ts, text in sorted(results):
+        lines = []
+        for line in text.splitlines():
+            line = " ".join(line.split())
+            if len(line) < 4 or not re.search(r"[A-Za-z]{3,}", line):
+                continue
+            if line in seen:
+                continue
+            seen.add(line)
+            lines.append(line)
+        if lines:
+            blocks.append(f"[{ts:.0f}s] " + " | ".join(lines)[:300])
+    return "\n".join(blocks)[:6000]
+
+
 def _run_manual_job(manual_id: str, source_id: str, api_key: str) -> None:
     """Background worker: extract steps, then screenshot each one."""
     def on_stage(name: str):
@@ -2387,7 +2602,9 @@ def _run_manual_job(manual_id: str, source_id: str, api_key: str) -> None:
         duration = float(src.get("duration") or 0)
         title = src.get("title") or ""
         on_stage("extract")
-        steps = _extract_steps(segments, title, duration, api_key)
+        screen_text = _ocr_screen_text(video_path, duration, segments)
+        steps = _extract_steps(segments, title, duration, api_key,
+                               screen_text=screen_text)
         if steps is None:
             raise PipelineError("manual", "提炼步骤失败（大模型没返回可用结果），请重试")
         on_stage("shots")
