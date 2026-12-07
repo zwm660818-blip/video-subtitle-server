@@ -1283,6 +1283,9 @@ FIXED_PATTERNS = [
     (re.compile(r"(编排模式[，,]英文叫)(\s*)Architecture"), r"\1\2Orchestrator"),
     # Live re-run wrote "不降质，正常用" with a comma.
     (re.compile(r"不降质([，,]?正常用)"), r"不降智\1"),
+    # "Cloud 的 Opus" survived the phrase table on the live server
+    # 2026-12-07; enforce it as a pattern as well.
+    (re.compile(r"Cloud\s*的\s*Opus"), "Claude 的 Opus"),
 ]
 
 
