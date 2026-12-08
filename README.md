@@ -69,3 +69,5 @@ Render 免费档部署时会要求绑卡（$1 临时预授权），没卡走不�
 - 这是个个人试用后端，CORS 全开，没有做鉴权——别把地址公开到处发。
 
 <!-- redeploy 2026-12-05 13:54: trigger SnapDeploy auto-deploy for tutorial manual feature (fix: install curl in Dockerfile + font download retry/fallback; previous build never swapped, likely curl missing in slim image) -->
+
+<!-- redeploy 2026-12-08: trigger SnapDeploy auto-deploy for YouTube yt-dlp parser (commit 6a24409 webhook received but container never swapped) -->
