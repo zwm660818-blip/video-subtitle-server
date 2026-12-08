@@ -6,3 +6,4 @@ opencc-python-reimplemented  # Traditional -> Simplified conversion (pure Python
 reportlab  # PDF export for /manual/export (pure Python, no system libs)
 python-docx  # Word export for /manual/export (pure Python)
 Pillow  # image sizing for PDF/DOCX export (python-docx needs it too)
+yt-dlp  # YouTube parsing (zacao/hk0/digitaldialogue don't support it)

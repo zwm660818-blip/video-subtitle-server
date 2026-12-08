@@ -428,10 +428,48 @@ def _parse_via_digitaldialogue(url: str) -> tuple[str, str, list[str], bool] | N
     return video_url, str(title), [], False
 
 
+def _parse_via_ytdlp(url: str) -> tuple[str, str, list[str], bool] | None:
+    """Try yt-dlp for YouTube. None of zacao/hk0/digitaldialogue support
+    YouTube, so youtu.be links always failed at parse (2026-12-08).
+    Prefer a combined audio+video format <=720p (manual screenshots need
+    picture); fall back to best audio-only. The googlevideo URL is bound
+    to this server's IP, which is fine: parse and download both run here."""
+    if not any(host in url for host in ("youtube.com", "youtu.be")):
+        return None
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+    try:
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True,
+                               "socket_timeout": 30}) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception:
+        return None
+    if not info:
+        return None
+    formats = [f for f in (info.get("formats") or []) if f.get("url")]
+    combined = [f for f in formats
+                if f.get("vcodec") not in (None, "none")
+                and f.get("acodec") not in (None, "none")
+                and (f.get("height") or 0) <= 720]
+    combined.sort(key=lambda f: f.get("height") or 0, reverse=True)
+    audio = [f for f in formats
+             if f.get("vcodec") in (None, "none")
+             and f.get("acodec") not in (None, "none")]
+    audio.sort(key=lambda f: f.get("abr") or 0, reverse=True)
+    picks = combined[:1] + audio[:1]
+    if not picks:
+        return None
+    title = info.get("title") or "未命名视频"
+    return picks[0]["url"], str(title), [p["url"] for p in picks[1:]], False
+
+
 PARSERS = [
     ("zacao", _parse_via_zacao),
     ("hk0", _parse_via_hk0),
     ("digitaldialogue", _parse_via_digitaldialogue),
+    ("ytdlp", _parse_via_ytdlp),
 ]
 
 
