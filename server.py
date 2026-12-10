@@ -1516,7 +1516,7 @@ def merge_segments(segments: list[dict], max_chars: int = 220, max_gap: float = 
     return merged
 
 
-def _fill_transcript_gaps(primary: list[dict], secondary: list[dict], gap_threshold: float = 4.0, tol: float = 1.0) -> list[dict]:
+def _fill_transcript_gaps(primary: list[dict], secondary: list[dict], gap_threshold: float = 4.0, tol: float = 1.0, duration: float = 0.0) -> list[dict]:
     """Fill long silence gaps in the primary transcript with secondary-model segments.
 
     Whisper sometimes skips whole passages -- the model just doesn't emit
@@ -1558,6 +1558,42 @@ def _fill_transcript_gaps(primary: list[dict], secondary: list[dict], gap_thresh
             gap_end = float(primary[i + 1].get("start", 0))
             if gap_end - gap_start > gap_threshold:
                 merged.extend(inside(gap_start, gap_end))
+    # Tail gap: primary ends well before the video does (2026-12-10
+    # Kuaishou 富爸爸 video: large-v3 stopped at 21.66s of 28.3s, turbo
+    # heard the whole thing as ONE segment 0-27.98s, so inside() could
+    # never match it). Take secondary segments overlapping the tail; when
+    # one straddles the gap start, keep only the text after the part the
+    # primary already has (aligned on punctuation-stripped text).
+    if duration and primary:
+        tail_start = float(primary[-1].get("end", 0))
+        if duration - tail_start > gap_threshold:
+            have = "".join((x.get("text") or "") for x in primary)
+            strip = lambda t: "".join(ch for ch in t if ch.isalnum())
+            have_n = strip(have)
+            for seg in secondary:
+                if float(seg.get("end", 0)) <= tail_start + tol:
+                    continue
+                text = (seg.get("text") or "").strip()
+                if not text:
+                    continue
+                if float(seg.get("start", 0)) >= tail_start - tol:
+                    merged.append(dict(seg))
+                    continue
+                # Straddling segment: align stripped texts, suffix is new.
+                pos, matched = 0, 0
+                for i, ch in enumerate(text):
+                    if not ch.isalnum():
+                        continue
+                    if matched < len(have_n) and ch == have_n[matched]:
+                        matched += 1
+                        pos = i + 1
+                    elif matched >= len(have_n) * 0.9:
+                        break
+                suffix = text[pos:].strip(" ，。；：、")
+                if suffix and matched >= len(have_n) * 0.8:
+                    merged.append({"start": round(tail_start, 2),
+                                   "end": round(float(seg.get("end", duration)), 2),
+                                   "text": suffix})
     merged.sort(key=lambda s: float(s.get("start", 0)))
     # De-duplicate: the 1.0s tolerance can re-insert a boundary segment
     # the primary already has (same speech, split at a slightly different
@@ -1710,7 +1746,7 @@ def do_transcribe(
                         "text": seg.get("text", ""),
                     })
         if mode == "accurate" and segments_fast:
-            segments = _fill_transcript_gaps(segments, segments_fast)
+            segments = _fill_transcript_gaps(segments, segments_fast, duration=duration)
         # Merge Whisper's pause-splits back into whole sentences before
         # proofreading and translation, so a sentence is never cut in half
         # across two segments (e.g. "over a trillion" / "dollars").
